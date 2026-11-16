@@ -674,6 +674,30 @@ def list_deployments(
         raise DeploymentStoreError("MongoDB query failed.") from error
 
 
+def aggregate_deployment_status_counts(
+    database: Database,
+    project_id: ObjectId | str | None = None,
+) -> list[dict]:
+    """Count deployments by status, optionally limited to one project."""
+    pipeline = []
+    if project_id is not None:
+        p_id = _normalize_object_id(project_id, "project_id")
+        pipeline.append({"$match": {"project_id": p_id}})
+
+    pipeline.extend(
+        [
+            {"$group": {"_id": "$status", "count": {"$sum": 1}}},
+            {"$sort": {"_id": 1}},
+            {"$project": {"_id": 0, "status": "$_id", "count": 1}},
+        ]
+    )
+
+    try:
+        return list(database.deployments.aggregate(pipeline))
+    except PyMongoError as error:
+        raise DeploymentStoreError("MongoDB query failed.") from error
+
+
 def get_active_deployment(
     database: Database,
     project_id: ObjectId | str,

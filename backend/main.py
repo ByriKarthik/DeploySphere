@@ -1,3 +1,4 @@
+
 """DeploySphere FastAPI application entry point."""
 
 from collections.abc import AsyncIterator
@@ -16,7 +17,12 @@ from backend.routers.project_workspaces import router as project_workspaces_rout
 from backend.routers.project_detections import router as project_detections_router
 from backend.routers.project_builds import router as project_builds_router
 from backend.routers.deployments import router as deployments_router
+from backend.routers.deployment_reports import router as deployment_reports_router
+from backend.routers.query_plan_diagnostics import (
+    router as query_plan_diagnostics_router,
+)
 from backend.routers.startup_diagnostics import router as startup_diagnostics_router
+from backend.routers.recovered_history import router as recovered_history_router
 from backend.services.deployment_inspector import inspect_active_deployments
 
 
@@ -78,7 +84,10 @@ app.include_router(project_workspaces_router)
 app.include_router(project_detections_router)
 app.include_router(project_builds_router)
 app.include_router(deployments_router)
+app.include_router(deployment_reports_router)
+app.include_router(query_plan_diagnostics_router)
 app.include_router(startup_diagnostics_router)
+app.include_router(recovered_history_router)
 
 
 @app.get("/")

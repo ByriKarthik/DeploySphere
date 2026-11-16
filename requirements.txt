@@ -1,0 +1,6 @@
+# Runtime dependencies for the DeploySphere backend.
+fastapi
+pydantic
+pymongo
+python-dotenv
+uvicorn

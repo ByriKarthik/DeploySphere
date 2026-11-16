@@ -35,6 +35,7 @@ __pycache__/
 .pytest_cache/
 temp_pytest/
 .pytest_tmp/
+.pytest-tmp/
 .mypy_cache/
 .ruff_cache/
 .hypothesis/

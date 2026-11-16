@@ -1,5 +1,7 @@
 """Create and configure DeploySphere's MongoDB collections."""
 
+from typing import Literal
+
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
@@ -360,9 +362,30 @@ COLLECTION_VALIDATORS = {
     },
 }
 
+PROJECT_SEARCH_TEXT_INDEX_NAME = "project_search_text"
+PROJECT_SEARCH_TEXT_INDEX_KEYS = [
+    ("name", "text"),
+    ("repository_url", "text"),
+    ("branch", "text"),
+]
+PROJECT_SEARCH_TEXT_INDEX_WEIGHTS = {
+    "name": 10,
+    "repository_url": 5,
+    "branch": 2,
+}
+PROJECT_SEARCH_TEXT_INDEX_OPTIONS = {
+    "name": PROJECT_SEARCH_TEXT_INDEX_NAME,
+    "weights": PROJECT_SEARCH_TEXT_INDEX_WEIGHTS,
+    "default_language": "none",
+}
+
 COLLECTION_INDEXES = {
     "projects": [
         ([ ("repository_url", 1), ("branch", 1) ], {"unique": True}),
+        (
+            PROJECT_SEARCH_TEXT_INDEX_KEYS,
+            PROJECT_SEARCH_TEXT_INDEX_OPTIONS,
+        ),
     ],
     "deployments": [
         ([ ("project_id", 1), ("created_at", -1) ], {}),
@@ -530,7 +553,9 @@ def _check_active_deployments(db: Database) -> None:
         )
 
 
-def _create_index(collection, keys: list[tuple[str, int]], options: dict) -> None:
+def _create_index(
+    collection, keys: list[tuple[str, int | str]], options: dict
+) -> None:
     """Create an index and report duplicate-data or index-option conflicts clearly."""
     index_name = "_".join(f"{field}_{direction}" for field, direction in keys)
     try:
@@ -546,6 +571,74 @@ def _create_index(collection, keys: list[tuple[str, int]], options: dict) -> Non
             f"MongoDB could not ensure index {index_name} on {collection.name}. "
             "Check for an existing index with conflicting keys or options."
         ) from error
+
+
+def _is_text_index(index_info: dict) -> bool:
+    """Identify text indexes from MongoDB's index-information representation."""
+    if "weights" in index_info:
+        return True
+    keys = index_info.get("key", ())
+    return isinstance(keys, (list, tuple)) and any(
+        isinstance(key, (list, tuple)) and len(key) == 2 and key[1] == "text"
+        for key in keys
+    )
+
+
+def _is_expected_project_search_index(name: str, index_info: dict) -> bool:
+    """Check that the named project text index has the expected definition."""
+    allowed_options = {
+        "key",
+        "name",
+        "v",
+        "ns",
+        "weights",
+        "default_language",
+        "language_override",
+        "textIndexVersion",
+    }
+    key_pattern = index_info.get("key", ())
+    return (
+        name == PROJECT_SEARCH_TEXT_INDEX_NAME
+        and [tuple(key) for key in key_pattern] == [("_fts", "text"), ("_ftsx", 1)]
+        and index_info.get("weights") == PROJECT_SEARCH_TEXT_INDEX_WEIGHTS
+        and index_info.get("default_language") == "none"
+        and index_info.get("language_override", "language") == "language"
+        and set(index_info).issubset(allowed_options)
+    )
+
+
+def ensure_project_search_text_index(
+    db: Database,
+) -> Literal["created", "already_present"]:
+    """Create the project text index only when no conflicting text index exists."""
+    collection = db["projects"]
+    indexes = collection.index_information()
+    text_indexes = [
+        (name, index_info)
+        for name, index_info in indexes.items()
+        if _is_text_index(index_info)
+    ]
+
+    if text_indexes:
+        if len(text_indexes) == 1 and _is_expected_project_search_index(
+            *text_indexes[0]
+        ):
+            return "already_present"
+        raise RuntimeError(
+            "A conflicting text index exists on projects; no index was changed."
+        )
+
+    if PROJECT_SEARCH_TEXT_INDEX_NAME in indexes:
+        raise RuntimeError(
+            f"An index named {PROJECT_SEARCH_TEXT_INDEX_NAME} already exists on "
+            "projects but is not the expected text index; no index was changed."
+        )
+
+    collection.create_index(
+        PROJECT_SEARCH_TEXT_INDEX_KEYS,
+        **PROJECT_SEARCH_TEXT_INDEX_OPTIONS,
+    )
+    return "created"
 
 
 def _migration_collection_info(db: Database, name: str) -> dict | None:

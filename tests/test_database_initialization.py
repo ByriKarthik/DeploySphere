@@ -33,6 +33,13 @@ def test_initialize_creates_collections_and_indexes(disposable_database):
 
     project_indexes = disposable_database.projects.index_information()
     assert project_indexes["repository_url_1_branch_1"]["unique"] is True
+    text_index = project_indexes["project_search_text"]
+    assert text_index["weights"] == {
+        "name": 10,
+        "repository_url": 5,
+        "branch": 2,
+    }
+    assert text_index["default_language"] == "none"
 
     deployment_indexes = disposable_database.deployments.index_information()
     assert "project_id_1_created_at_-1" in deployment_indexes

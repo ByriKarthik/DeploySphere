@@ -6,7 +6,7 @@ import re
 from urllib.parse import urlsplit
 
 from bson import ObjectId
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
@@ -84,6 +84,12 @@ class ProjectResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     workspace: "WorkspaceSummary | None" = None
+
+
+class ProjectSearchResponse(ProjectResponse):
+    """Project fields with the MongoDB text-search relevance score."""
+
+    text_score: float
 
 
 class DetectionSummary(BaseModel):
@@ -225,18 +231,77 @@ def create_project(project: ProjectCreate) -> ProjectResponse:
     return ProjectResponse(**_format_project(document))
 
 
+@router.get("/search", response_model=list[ProjectSearchResponse])
+def search_projects(
+    q: str = Query(..., min_length=1, max_length=200),
+    limit: int = Query(default=10, ge=1, le=50),
+) -> list[ProjectSearchResponse]:
+    """Search project names, repository URLs, and branches by text relevance."""
+    normalized_query = " ".join(q.split())
+    if not normalized_query:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Search query must not be empty.",
+        )
+
+    try:
+        documents = (
+            connection.database.projects.find(
+                {"$text": {"$search": normalized_query}},
+                {"score": {"$meta": "textScore"}},
+            )
+            .sort([("score", {"$meta": "textScore"})])
+            .limit(limit)
+        )
+        results = []
+        for document in documents:
+            project = _format_project(document)
+            project["text_score"] = float(document["score"])
+            results.append(ProjectSearchResponse(**project))
+        return results
+    except PyMongoError as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Projects could not be searched because MongoDB is unavailable.",
+        ) from error
+
+
 @router.get("", response_model=list[ProjectListResponse])
 def list_projects() -> list[ProjectListResponse]:
     """Return projects with workspace and current-commit detection summaries."""
     try:
-        documents = list(connection.database.projects.find().sort("created_at", -1))
+        documents = list(
+            connection.database.projects.find(
+                projection={
+                    "_id": 1,
+                    "name": 1,
+                    "repository_url": 1,
+                    "branch": 1,
+                    "project_type": 1,
+                    "deployment_config": 1,
+                    "created_at": 1,
+                    "updated_at": 1,
+                },
+            ).sort("created_at", -1)
+        )
         project_ids = [document["_id"] for document in documents]
         workspace_by_project: dict[ObjectId, dict] = {}
         detection_by_pair: dict[tuple[ObjectId, ObjectId], dict] = {}
         if project_ids:
             workspaces = list(
                 connection.database.repository_workspaces.find(
-                    {"project_id": {"$in": project_ids}}
+                    {"project_id": {"$in": project_ids}},
+                    projection={
+                        "_id": 1,
+                        "project_id": 1,
+                        "status": 1,
+                        "repository_url": 1,
+                        "branch": 1,
+                        "commit_hash": 1,
+                        "error": 1,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    },
                 )
             )
             workspace_by_project = {
@@ -254,7 +319,23 @@ def list_projects() -> list[ProjectListResponse]:
                     {
                         "project_id": {"$in": [item["project_id"] for item in cloned_workspaces]},
                         "workspace_id": {"$in": [item["_id"] for item in cloned_workspaces]},
-                    }
+                    },
+                    projection={
+                        "_id": 0,
+                        "project_id": 1,
+                        "workspace_id": 1,
+                        "status": 1,
+                        "application_type": 1,
+                        "build_method": 1,
+                        "detected_application_types": 1,
+                        "detected_build_methods": 1,
+                        "detected_files": 1,
+                        "confidence": 1,
+                        "warnings": 1,
+                        "commit_hash": 1,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    },
                 )
                 detection_by_pair = {
                     (detection["project_id"], detection["workspace_id"]): detection

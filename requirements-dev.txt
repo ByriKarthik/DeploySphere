@@ -1,0 +1,4 @@
+# Development and test dependencies, including the runtime requirements.
+-r requirements.txt
+pytest
+httpx

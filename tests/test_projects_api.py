@@ -123,7 +123,7 @@ class UnavailableProjects:
     def insert_one(self, document):
         raise ServerSelectionTimeoutError("MongoDB is unavailable")
 
-    def find(self):
+    def find(self, filter=None, projection=None, **kwargs):
         raise ServerSelectionTimeoutError("MongoDB is unavailable")
 
 
@@ -387,12 +387,14 @@ def test_project_listing_uses_constant_batch_query_count(monkeypatch):
         _insert_listing_detection(database, project_id, workspace_id, now)
 
     counts = {"projects": 0, "repository_workspaces": 0, "application_detections": 0}
+    projections = {}
     collection_type = type(database.projects)
     original_find = collection_type.find
 
     def count_find(collection, *args, **kwargs):
         if collection.name in counts:
             counts[collection.name] += 1
+            projections[collection.name] = kwargs.get("projection")
         return original_find(collection, *args, **kwargs)
 
     monkeypatch.setattr(collection_type, "find", count_find)
@@ -405,6 +407,45 @@ def test_project_listing_uses_constant_batch_query_count(monkeypatch):
             "projects": 1,
             "repository_workspaces": 1,
             "application_detections": 1,
+        }
+        assert projections == {
+            "projects": {
+                "_id": 1,
+                "name": 1,
+                "repository_url": 1,
+                "branch": 1,
+                "project_type": 1,
+                "deployment_config": 1,
+                "created_at": 1,
+                "updated_at": 1,
+            },
+            "repository_workspaces": {
+                "_id": 1,
+                "project_id": 1,
+                "status": 1,
+                "repository_url": 1,
+                "branch": 1,
+                "commit_hash": 1,
+                "error": 1,
+                "created_at": 1,
+                "updated_at": 1,
+            },
+            "application_detections": {
+                "_id": 0,
+                "project_id": 1,
+                "workspace_id": 1,
+                "status": 1,
+                "application_type": 1,
+                "build_method": 1,
+                "detected_application_types": 1,
+                "detected_build_methods": 1,
+                "detected_files": 1,
+                "confidence": 1,
+                "warnings": 1,
+                "commit_hash": 1,
+                "created_at": 1,
+                "updated_at": 1,
+            },
         }
     finally:
         client.drop_database(name)
@@ -431,5 +472,129 @@ def test_mongodb_failure_loading_workspaces_or_detections_returns_503(
         response = http.get("/api/projects")
         assert response.status_code == 503
         assert "database details" not in response.text
+    finally:
+        client.drop_database(name)
+
+
+def _insert_search_project(
+    database,
+    name: str,
+    repository_url: str,
+    branch: str,
+) -> ObjectId:
+    now = datetime.now(timezone.utc)
+    project_id = ObjectId()
+    database.projects.insert_one(
+        {
+            "_id": project_id,
+            "name": name,
+            "repository_url": repository_url,
+            "branch": branch,
+            "project_type": "unknown",
+            "deployment_config": {},
+            "created_at": now,
+            "updated_at": now,
+        }
+    )
+    return project_id
+
+
+def test_project_search_matches_all_indexed_fields_and_normalizes_query(monkeypatch):
+    name, database = _create_test_database(monkeypatch)
+    name_match = _insert_search_project(
+        database,
+        "Nova Dashboard",
+        "https://github.com/example/overview",
+        "main",
+    )
+    repository_match = _insert_search_project(
+        database,
+        "Repository Match",
+        "https://github.com/example/quasarterm",
+        "main",
+    )
+    branch_match = _insert_search_project(
+        database,
+        "Branch Match",
+        "https://github.com/example/branch",
+        "cometbranch",
+    )
+    try:
+        normalized = http.get(
+            "/api/projects/search",
+            params={"q": "  Nova    Dashboard  "},
+        )
+        repository = http.get(
+            "/api/projects/search", params={"q": "quasarterm"}
+        )
+        branch = http.get("/api/projects/search", params={"q": "cometbranch"})
+
+        assert (
+            normalized.status_code
+            == repository.status_code
+            == branch.status_code
+            == 200
+        )
+        assert normalized.json()[0]["id"] == str(name_match)
+        assert repository.json()[0]["id"] == str(repository_match)
+        assert branch.json()[0]["id"] == str(branch_match)
+        assert normalized.json()[0]["text_score"] > 0
+    finally:
+        client.drop_database(name)
+
+
+def test_project_search_returns_empty_list_when_no_project_matches(monkeypatch):
+    name, database = _create_test_database(monkeypatch)
+    _insert_search_project(
+        database,
+        "Ordinary Project",
+        "https://github.com/example/ordinary",
+        "main",
+    )
+    try:
+        response = http.get(
+            "/api/projects/search", params={"q": "unmatched-asteroid"}
+        )
+
+        assert response.status_code == 200
+        assert response.json() == []
+    finally:
+        client.drop_database(name)
+
+
+def test_project_search_rejects_empty_and_invalid_input(monkeypatch):
+    name, _ = _create_test_database(monkeypatch)
+    try:
+        empty = http.get("/api/projects/search", params={"q": "   "})
+        too_long = http.get("/api/projects/search", params={"q": "x" * 201})
+
+        assert empty.status_code == 422
+        assert too_long.status_code == 422
+    finally:
+        client.drop_database(name)
+
+
+def test_project_search_enforces_result_limit(monkeypatch):
+    name, database = _create_test_database(monkeypatch)
+    for number in range(3):
+        _insert_search_project(
+            database,
+            f"OrbitKeyword Project {number}",
+            f"https://github.com/example/orbit-keyword-{number}",
+            "main",
+        )
+    try:
+        limited = http.get(
+            "/api/projects/search",
+            params={"q": "OrbitKeyword", "limit": 2},
+        )
+        over_limit = http.get(
+            "/api/projects/search",
+            params={"q": "OrbitKeyword", "limit": 51},
+        )
+
+        assert limited.status_code == 200
+        assert len(limited.json()) == 2
+        assert over_limit.status_code == 422
     finally:
         client.drop_database(name)
