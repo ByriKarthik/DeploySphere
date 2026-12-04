@@ -1,6 +1,7 @@
 """API endpoints for project deployment history and lifecycle operations."""
 
 from datetime import datetime, timezone
+from typing import Literal
 
 from bson import ObjectId
 from fastapi import APIRouter, Header, HTTPException, Query, Response
@@ -9,16 +10,19 @@ from pymongo.errors import PyMongoError
 
 from backend.database import connection
 from backend.services import deployment_coordinator as coordinator
+from backend.routers.application_proxy import configured_application_url
 
 
 router = APIRouter(prefix="/api/projects", tags=["deployments"])
 
 
 class DeploymentCreate(BaseModel):
-    """Explicit image build and container port for a deployment request."""
+    """Deployment request with Docker as the backward-compatible default."""
 
     image_build_id: str = Field(min_length=1)
     container_port: int = Field(ge=1, le=65535, strict=True)
+    health_path: str = Field(default="/", min_length=1, max_length=255)
+    provider: Literal["docker", "kubernetes"] = "docker"
 
 
 class DeploymentErrorResponse(BaseModel):
@@ -36,11 +40,17 @@ class DeploymentResponse(BaseModel):
     project_id: str
     image_build_id: str | None = None
     status: str
+    provider: Literal["docker", "kubernetes"] = "docker"
     commit_hash: str | None = None
     image_tag: str | None = None
+    image_reference: str | None = None
     container_port: int | None = None
     allocated_port: int | None = None
+    health_path: str | None = None
+    health_status: str | None = None
+    health_checked_at: datetime | None = None
     deployment_url: str | None = None
+    application_url: str | None = None
     error: DeploymentErrorResponse | None = None
     created_at: datetime
     updated_at: datetime | None = None
@@ -65,11 +75,21 @@ def _format_deployment(document: dict) -> DeploymentResponse:
             else None
         ),
         status=document["status"],
+        provider=document.get("provider", "docker"),
         commit_hash=document.get("commit_hash"),
         image_tag=document.get("docker_image"),
+        image_reference=document.get("image_reference", document.get("docker_image")),
         container_port=document.get("container_port"),
         allocated_port=document.get("allocated_port"),
+        health_path=document.get("health_path"),
+        health_status=document.get("health_status"),
+        health_checked_at=(
+            _as_utc(document["health_checked_at"])
+            if isinstance(document.get("health_checked_at"), datetime)
+            else None
+        ),
         deployment_url=document.get("deployment_url"),
+        application_url=configured_application_url(str(document["_id"])),
         error=(
             {
                 "code": error["code"],
@@ -151,6 +171,8 @@ def create_project_deployment(
             image_build_id=request.image_build_id,
             container_port=request.container_port,
             idempotency_key=idempotency_key,
+            health_path=request.health_path,
+            provider=request.provider,
         )
     except (
         coordinator.DeploymentRequestError,
@@ -259,6 +281,29 @@ def restart_project_deployment(project_id: str, deployment_id: str) -> Deploymen
     _require_project(project_object_id)
     try:
         document = coordinator.restart_deployment(
+            connection.database, project_object_id, deployment_object_id
+        )
+    except (
+        coordinator.DeploymentRequestError,
+        coordinator.DeploymentConflictError,
+        coordinator.DeploymentStoreError,
+        PyMongoError,
+    ) as error:
+        _raise_service_error(error)
+    return _format_deployment(document)
+
+
+@router.post(
+    "/{project_id}/deployments/{deployment_id}/reconcile",
+    response_model=DeploymentResponse,
+)
+def reconcile_project_deployment(project_id: str, deployment_id: str) -> DeploymentResponse:
+    """Release an unknown deployment only after ownership-verified inspection."""
+    project_object_id = _project_object_id(project_id)
+    deployment_object_id = _deployment_object_id(deployment_id)
+    _require_project(project_object_id)
+    try:
+        document = coordinator.reconcile_unknown_deployment(
             connection.database, project_object_id, deployment_object_id
         )
     except (

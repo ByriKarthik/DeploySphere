@@ -56,12 +56,12 @@ def _successful_build_result():
     )
 
 
-def _runtime_result(operation, *, state, allocated_port=None):
+def _runtime_result(operation, deployment_id, *, state, allocated_port=None):
     return RuntimeResult(
         operation=operation,
         outcome="succeeded",
         container_id=CONTAINER_ID,
-        container_name="deploysphere-mocked",
+        container_name=f"deploysphere-{deployment_id}",
         container_port=8080,
         allocated_port=allocated_port,
         state=state,
@@ -101,19 +101,19 @@ def test_complete_deployment_api_workflow(isolated_api_database, monkeypatch):
 
     def fake_create(image_tag, project_id, deployment_id, container_port, timeout_seconds=30):
         runtime_calls["create"].append((image_tag, project_id, deployment_id, container_port))
-        return _runtime_result("create", state="created")
+        return _runtime_result("create", deployment_id, state="created")
 
     def fake_start(container_id, project_id, deployment_id, timeout_seconds=30):
         runtime_calls["start"].append((container_id, project_id, deployment_id))
-        return _runtime_result("start", state="running", allocated_port=49152)
+        return _runtime_result("start", deployment_id, state="running", allocated_port=49152)
 
     def fake_stop(container_id, project_id, deployment_id, timeout_seconds=30):
         runtime_calls["stop"].append((container_id, project_id, deployment_id))
-        return _runtime_result("stop", state="exited")
+        return _runtime_result("stop", deployment_id, state="exited")
 
     def fake_restart(container_id, project_id, deployment_id, timeout_seconds=30):
         runtime_calls["restart"].append((container_id, project_id, deployment_id))
-        return _runtime_result("restart", state="running", allocated_port=49153)
+        return _runtime_result("restart", deployment_id, state="running", allocated_port=49153)
 
     monkeypatch.setattr(project_workspaces, "clone_repository", fake_clone)
     monkeypatch.setattr(application_detection, "detect_application", fake_detect)
@@ -122,6 +122,7 @@ def test_complete_deployment_api_workflow(isolated_api_database, monkeypatch):
     monkeypatch.setattr(deployment_coordinator.docker_runtime, "start_container", fake_start)
     monkeypatch.setattr(deployment_coordinator.docker_runtime, "stop_container", fake_stop)
     monkeypatch.setattr(deployment_coordinator.docker_runtime, "restart_container", fake_restart)
+    monkeypatch.setattr(deployment_coordinator, "_check_readiness", lambda _port, _path: True)
 
     registration = http.post(
         "/api/projects",
@@ -393,11 +394,13 @@ def test_stop_restart_concurrency_allows_only_one_runtime_operation(
         runtime_calls.append("stop")
         stop_started.set()
         assert allow_stop_to_finish.wait(timeout=10)
-        return _runtime_result("stop", state="exited")
+        return _runtime_result("stop", kwargs["deployment_id"], state="exited")
 
     def unexpected_restart(**kwargs):
         runtime_calls.append("restart")
-        return _runtime_result("restart", state="running", allocated_port=49153)
+        return _runtime_result(
+            "restart", kwargs["deployment_id"], state="running", allocated_port=49153
+        )
 
     monkeypatch.setattr(deployment_coordinator.docker_runtime, "stop_container", blocking_stop)
     monkeypatch.setattr(
@@ -452,7 +455,7 @@ def test_persistence_failure_after_accepted_stop_marks_outcome_unknown(
 
     def accepted_stop(**kwargs):
         runtime_calls.append(kwargs)
-        return _runtime_result("stop", state="exited")
+        return _runtime_result("stop", kwargs["deployment_id"], state="exited")
 
     monkeypatch.setattr(
         pymongo.collection.Collection, "find_one_and_update", fail_final_stop

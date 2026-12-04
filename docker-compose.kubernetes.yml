@@ -1,0 +1,13 @@
+# Opt-in read-only kubeconfig directory mount. Atomic host-side rotations become
+# visible inside the backend through the directory bind mount.
+services:
+  backend:
+    environment:
+      DEPLOYSPHERE_KUBECONFIG: /run/secrets/kubernetes/kubeconfig
+    volumes:
+      - type: bind
+        source: ${DEPLOYSPHERE_KUBECONFIG_HOST_PATH:?Set DEPLOYSPHERE_KUBECONFIG_HOST_PATH to the protected kubeconfig directory}
+        target: /run/secrets/kubernetes
+        read_only: true
+        bind:
+          create_host_path: false

@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
 from uuid import uuid4
 
 from bson import ObjectId
@@ -13,9 +14,11 @@ from backend.services.application_detector import DetectionResult
 from backend.services.docker_image_builder import (
     BuildError,
     BuildResult,
+    IMAGE_TAG_PATTERN,
     build_docker_image,
     create_unique_image_tag,
 )
+from backend.services import ecr_publisher
 from backend.services.git_clone import GitCloneError, resolve_workspace_paths
 
 
@@ -35,6 +38,12 @@ class ImageBuildConflict(Exception):
 
 class ImageBuildStoreError(Exception):
     """MongoDB could not reserve or persist an image build."""
+
+
+ECR_DIGEST_PATTERN = re.compile(r"^sha256:[a-f0-9]{64}$")
+ECR_REPOSITORY_URI_PATTERN = re.compile(
+    r"^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?/[a-z0-9._/-]+$"
+)
 
 
 def _now() -> datetime:
@@ -399,3 +408,110 @@ def get_image_build(database, project_id: ObjectId, build_id: ObjectId) -> dict 
         )
     except PyMongoError as error:
         raise ImageBuildStoreError from error
+
+
+def publish_image_build(
+    database,
+    project_id: ObjectId | str,
+    build_id: ObjectId | str,
+    *,
+    publisher=None,
+) -> tuple[dict, bool]:
+    """Publish one successful build and persist its immutable ECR reference.
+
+    The publisher is injectable so this orchestration can be tested without
+    AWS or Docker. A completed ECR result is returned as an idempotent replay.
+    """
+    try:
+        project_object_id = project_id if isinstance(project_id, ObjectId) else ObjectId(project_id)
+        build_object_id = build_id if isinstance(build_id, ObjectId) else ObjectId(build_id)
+    except Exception as error:
+        raise ImageBuildRequestError("invalid_build_id", "The project or build ID is invalid.", 400) from error
+
+    try:
+        build = database.image_builds.find_one(
+            {"_id": build_object_id, "project_id": project_object_id}
+        )
+    except PyMongoError as error:
+        raise ImageBuildStoreError from error
+    if build is None:
+        raise ImageBuildRequestError("image_build_not_found", "Image build not found.", 404)
+    if build.get("status") != "succeeded":
+        raise ImageBuildRequestError(
+            "image_build_not_succeeded", "Only successfully built images can be published.", 409
+        )
+
+    existing_reference = build.get("ecr_image_reference")
+    existing_digest = build.get("ecr_image_digest")
+    if existing_reference is not None or existing_digest is not None:
+        if (
+            isinstance(existing_reference, str)
+            and isinstance(existing_digest, str)
+            and ECR_DIGEST_PATTERN.fullmatch(existing_digest)
+            and existing_reference.endswith(f"@{existing_digest}")
+        ):
+            return build, True
+        raise ImageBuildConflict("The stored ECR publication metadata is incomplete or inconsistent.")
+
+    image_tag = build.get("image_tag")
+    attempt_id = build.get("attempt_id")
+    if (
+        not isinstance(image_tag, str)
+        or not IMAGE_TAG_PATTERN.fullmatch(image_tag)
+        or not isinstance(attempt_id, str)
+    ):
+        raise ImageBuildRequestError("invalid_image_build", "The successful image build record is invalid.", 409)
+
+    publish = publisher or ecr_publisher.publish_image
+    result = publish(image_tag, build_object_id)
+    expected_tag = f"build-{build_object_id}"
+    if (
+        not isinstance(result.repository_uri, str)
+        or not ECR_REPOSITORY_URI_PATTERN.fullmatch(result.repository_uri)
+        or result.image_tag != expected_tag
+        or not isinstance(result.digest, str)
+        or not ECR_DIGEST_PATTERN.fullmatch(result.digest)
+        or result.image_reference != f"{result.repository_uri}@{result.digest}"
+    ):
+        raise ecr_publisher.ECRPublishError(
+            "ecr_invalid_publish_result", "The ECR publisher returned invalid image metadata."
+        )
+
+    now = _now()
+    fields = {
+        "ecr_repository_uri": result.repository_uri,
+        "ecr_image_tag": result.image_tag,
+        "ecr_image_digest": result.digest,
+        "ecr_image_reference": result.image_reference,
+        "ecr_published_at": now,
+        "updated_at": now,
+    }
+    try:
+        updated = database.image_builds.find_one_and_update(
+            {
+                "_id": build_object_id,
+                "project_id": project_object_id,
+                "attempt_id": attempt_id,
+                "status": "succeeded",
+                "image_tag": image_tag,
+            },
+            {"$set": fields},
+            return_document=ReturnDocument.AFTER,
+        )
+    except PyMongoError as error:
+        raise ImageBuildStoreError from error
+    if updated is None:
+        try:
+            current = database.image_builds.find_one(
+                {"_id": build_object_id, "project_id": project_object_id}
+            )
+        except PyMongoError as error:
+            raise ImageBuildStoreError from error
+        if (
+            current is not None
+            and current.get("ecr_image_digest") == result.digest
+            and current.get("ecr_image_reference") == result.image_reference
+        ):
+            return current, True
+        raise ImageBuildConflict("The image-build record changed before ECR metadata could be saved.")
+    return updated, False

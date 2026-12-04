@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: DeploySphere
+    orgId: 1
+    folder: DeploySphere
+    type: file
+    disableDeletion: true
+    editable: false
+    options:
+      path: /var/lib/grafana/dashboards

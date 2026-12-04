@@ -1,0 +1,10 @@
+aws_region                    = "ap-southeast-2"
+developer_ip_cidr             = "128.185.168.207/32"
+workload_ami_id               = "ami-0c66e65aa653719c5"
+workload_instance_type        = "t3a.large"
+workload_key_name             = "deploysphere-key"
+workload_root_volume_size     = 60
+ecr_repository_name           = "deploysphere-apps"
+k3s_version                   = "v1.37.2+k3s1"
+control_plane_imds_hop_limit = 2
+kubeconfig_parameter_name     = "/deploysphere/k3s/control-plane-kubeconfig"

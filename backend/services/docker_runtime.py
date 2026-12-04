@@ -41,6 +41,8 @@ PIPE_READER_COMPLETION_TIMEOUT_SECONDS = 3
 MAX_CAPTURE_BYTES = 64 * 1024
 READ_CHUNK_BYTES = 16 * 1024
 MAX_RESERVED_PIPE_CLEANUPS = 8
+READINESS_PROBE_IMAGE_ENV = "DEPLOYSPHERE_READINESS_PROBE_IMAGE"
+READINESS_PROBE_IMAGE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,254}$")
 
 RuntimeOutcome = Literal["succeeded", "failed", "indeterminate"]
 logger = logging.getLogger(__name__)
@@ -1063,10 +1065,16 @@ def _verified_inspection(
     expected_container_port: int | None = None,
     require_dynamic_loopback_binding: bool = False,
     verify_network_ports: bool = True,
+    classify_command_failures: bool = False,
 ) -> tuple[RuntimeInspection | None, RuntimeError | None, RuntimeOutcome]:
     command_result, data = _inspect_fields(session, container_id, timeout_seconds)
     if command_result.outcome != "succeeded":
-        return None, command_result.error, command_result.outcome
+        error = (
+            _inspect_failure(command_result, container_id)
+            if classify_command_failures
+            else command_result.error
+        )
+        return None, error, command_result.outcome
     if data is None or not _ownership_matches(data, container_id, identity):
         return None, RuntimeError("container_not_owned", "The container identity or DeploySphere ownership labels do not match."), "failed"
     state = data.get("state")
@@ -1246,7 +1254,11 @@ def verify_deploysphere_ownership(
     try:
         with _SessionOwner() as session:
             inspection, error, outcome = _verified_inspection(
-                session, container_id, identity, timeout
+                session,
+                container_id,
+                identity,
+                timeout,
+                classify_command_failures=True,
             )
             return _result(
                 "inspect", outcome, identity=identity, container_id=container_id,
@@ -1260,6 +1272,81 @@ def verify_deploysphere_ownership(
         return _result("inspect", "failed", identity=identity, container_id=container_id, error=RuntimeError(error.code, error.message))
     except Exception:
         return _result("inspect", "failed", identity=identity, container_id=container_id, error=RuntimeError("docker_runtime_error", "The container could not be inspected safely."))
+
+
+def probe_container_readiness(
+    container_id: str,
+    project_id: str | ObjectId,
+    deployment_id: str | ObjectId,
+    container_port: int,
+    health_path: str,
+    *,
+    timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+) -> bool:
+    """Probe an owned container through a short-lived shared-network-namespace helper.
+
+    The probe image is an operator-configured trusted image. Its helper shares
+    only the target container's network namespace; it receives no host port
+    publication, mounts, capabilities, or project-controlled command.
+    """
+    try:
+        container_id = _validate_container_id(container_id)
+        port = _validate_port(container_port)
+        timeout = _validate_timeout(timeout_seconds)
+    except ValueError:
+        return False
+    if (
+        not isinstance(health_path, str)
+        or not health_path.startswith("/")
+        or "\r" in health_path
+        or "\n" in health_path
+    ):
+        return False
+    image = os.getenv(READINESS_PROBE_IMAGE_ENV, "")
+    if not READINESS_PROBE_IMAGE_PATTERN.fullmatch(image):
+        logger.error("Readiness probe image is missing or invalid.")
+        return False
+
+    identity_result = verify_deploysphere_ownership(
+        container_id,
+        project_id,
+        deployment_id,
+        timeout_seconds=timeout,
+    )
+    if (
+        identity_result.outcome != "succeeded"
+        or identity_result.owned is not True
+        or identity_result.state != "running"
+        or identity_result.container_port != port
+    ):
+        return False
+
+    probe_script = (
+        "import sys, urllib.request; "
+        "response=urllib.request.urlopen(sys.argv[1], timeout=4); "
+        "print(response.status); "
+        "sys.exit(0 if 200 <= response.status < 300 else 1)"
+    )
+    target = f"http://127.0.0.1:{port}{health_path}"
+    try:
+        with _SessionOwner() as session:
+            result = _run_command(
+                session,
+                [
+                    "run", "--rm", "--network", f"container:{container_id}",
+                    "--read-only", "--cap-drop", "ALL",
+                    "--security-opt", "no-new-privileges",
+                    "--pids-limit", "16", "--memory", "64m", "--cpus", "0.25",
+                    "--entrypoint", "python", image, "-c", probe_script, target,
+                ],
+                timeout_seconds=timeout,
+            )
+        return result.outcome == "succeeded" and result.stdout.strip() in {
+            str(status).encode("ascii") for status in range(200, 300)
+        }
+    except Exception:
+        logger.exception("Docker readiness probe failed.")
+        return False
 
 
 def inspect_container(

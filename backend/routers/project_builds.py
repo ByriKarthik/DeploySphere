@@ -14,8 +14,10 @@ from backend.services.image_builds import (
     ImageBuildStoreError,
     get_image_build,
     list_image_builds,
+    publish_image_build,
     run_image_build,
 )
+from backend.services.ecr_publisher import ECRPublishError
 
 
 router = APIRouter(prefix="/api/projects", tags=["image builds"])
@@ -44,6 +46,10 @@ class ImageBuildResponse(BaseModel):
     commit_hash: str
     image_tag: str
     image_id: str | None = None
+    ecr_repository_uri: str | None = None
+    ecr_image_tag: str | None = None
+    ecr_image_digest: str | None = None
+    ecr_image_reference: str | None = None
     dockerfile_path: str
     build_duration: float
     log_bytes: int = 0
@@ -83,6 +89,10 @@ def _format_build(document: dict) -> ImageBuildResponse:
         commit_hash=document["commit_hash"],
         image_tag=document["image_tag"],
         image_id=document.get("image_id"),
+        ecr_repository_uri=document.get("ecr_repository_uri"),
+        ecr_image_tag=document.get("ecr_image_tag"),
+        ecr_image_digest=document.get("ecr_image_digest"),
+        ecr_image_reference=document.get("ecr_image_reference"),
         dockerfile_path=document["dockerfile_path"],
         build_duration=float(document.get("build_duration", 0.0)),
         log_bytes=document.get("log_bytes", 0),
@@ -119,6 +129,11 @@ def _raise_service_error(error: Exception) -> None:
         raise HTTPException(status_code=409, detail=str(error)) from error
     if isinstance(error, (ImageBuildStoreError, PyMongoError)):
         raise HTTPException(status_code=503, detail="MongoDB could not load or save the image build.") from error
+    if isinstance(error, ECRPublishError):
+        raise HTTPException(
+            status_code=error.status_code,
+            detail={"code": error.code, "message": error.message},
+        ) from error
     raise error
 
 
@@ -132,6 +147,21 @@ def build_project_image(project_id: str, response: Response) -> ImageBuildRespon
         _raise_service_error(error)
 
     response.status_code = 200 if cached else 201
+    return _format_build(document)
+
+
+@router.post("/{project_id}/builds/{build_id}/publish", response_model=ImageBuildResponse)
+def publish_project_image(project_id: str, build_id: str) -> ImageBuildResponse:
+    """Publish an existing successful local build to the configured ECR repository."""
+    project_object_id = _project_object_id(project_id)
+    if not ObjectId.is_valid(build_id):
+        raise HTTPException(status_code=400, detail="The build ID is invalid.")
+    try:
+        document, _cached = publish_image_build(
+            connection.database, project_object_id, ObjectId(build_id)
+        )
+    except (ImageBuildRequestError, ImageBuildConflict, ImageBuildStoreError, ECRPublishError, PyMongoError) as error:
+        _raise_service_error(error)
     return _format_build(document)
 
 

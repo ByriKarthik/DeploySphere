@@ -118,6 +118,12 @@ def get_startup_inspection(request: Request) -> StartupInspectionResponse:
             deployment_id = "unavailable"
             classification = "inspection_inconclusive"
         status = result.get("status")
+        reason = SAFE_REASONS[classification]
+        if status == "checking_ready":
+            reason = (
+                "Readiness was in progress at startup. Use deployment recovery to verify "
+                "the exact container and recheck the application before changing its state."
+            )
         findings.append(
             StartupInspectionFinding(
                 deployment_id=deployment_id,
@@ -127,7 +133,7 @@ def get_startup_inspection(request: Request) -> StartupInspectionResponse:
                     else "unknown" if isinstance(status, str) else None
                 ),
                 classification=classification,
-                reason=SAFE_REASONS[classification],
+                reason=reason,
             )
         )
 

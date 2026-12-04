@@ -8,16 +8,23 @@ from bson import ObjectId
 from pymongo.errors import PyMongoError
 
 from backend.database.initialize import ACTIVE_DEPLOYMENT_STATUSES
-from backend.services import docker_runtime
+from backend.services import deployment_provider, docker_runtime  # legacy test patch point
+from backend.services.deployment_provider import (
+    DeploymentInspection,
+    DeploymentResourceIdentity,
+    ProviderError,
+)
 
 
 logger = logging.getLogger(__name__)
-CONTAINER_ID_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 ATTEMPT_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 INSPECTION_PROJECTION = {
     "_id": 1,
     "project_id": 1,
     "status": 1,
+    "provider": 1,
+    "resource": 1,
+    "image_reference": 1,
     "container_id": 1,
     "container_name": 1,
     "attempt_id": 1,
@@ -31,7 +38,9 @@ CLASSIFICATIONS = (
     "exited_verified",
     "created_verified",
     "container_not_found",
+    "resource_not_found",
     "docker_unavailable",
+    "provider_unavailable",
     "identity_mismatch",
     "ambiguous_lookup",
     "missing_identity",
@@ -49,17 +58,30 @@ def _result(
     document: dict,
     classification: str,
     reason: str,
-    observation: docker_runtime.StartupContainerObservation | None = None,
+    inspection: DeploymentInspection | None = None,
 ) -> dict:
-    return {
+    resource = inspection.resource if inspection else None
+    provider_name = document.get("provider", "docker")
+    result = {
         "deployment_id": str(document.get("_id", "")),
         "status": document.get("status"),
+        "provider": document.get("provider", "docker"),
+        "resource": document.get("resource"),
         "classification": classification,
         "reason": reason,
-        "container_id": observation.container_id if observation else document.get("container_id"),
-        "container_name": observation.container_name if observation else document.get("container_name"),
-        "docker_state": observation.state if observation else None,
+        # Retain this response key for existing diagnostics clients.
+        "docker_state": inspection.state if inspection else None,
     }
+    if resource is not None:
+        result["resource"] = {
+            "id": resource.resource_id,
+            "name": resource.name,
+            "scope": resource.scope,
+        }
+    if provider_name == "docker":
+        result["container_id"] = resource.resource_id if resource else document.get("container_id")
+        result["container_name"] = resource.name if resource else document.get("container_name")
+    return result
 
 
 def _valid_port(value: object) -> bool:
@@ -85,13 +107,15 @@ def _snapshot_is_current(database, document: dict) -> bool:
 
 def _observation_classification(
     document: dict,
-    inspection: docker_runtime.StartupContainerInspection,
-) -> tuple[str, str, docker_runtime.StartupContainerObservation | None]:
+    inspection: DeploymentInspection,
+) -> tuple[str, str, DeploymentInspection | None]:
     error = inspection.error
     if error is not None:
         if error.code in {
             "container_not_found",
+            "resource_not_found",
             "docker_unavailable",
+            "provider_unavailable",
             "identity_mismatch",
             "ambiguous_lookup",
             "missing_identity",
@@ -99,83 +123,63 @@ def _observation_classification(
             return error.code, error.message, None
         return "inspection_inconclusive", error.message, None
 
-    observation = inspection.observation
-    if observation is None:
-        return "inspection_inconclusive", "Docker returned no observation.", None
-    expected_name = f"deploysphere-{document['_id']}"
+    resource = inspection.resource
+    if resource is None:
+        return "inspection_inconclusive", "The provider returned no resource identity.", None
+    provider_name = document.get("provider", "docker")
+    stored_resource = document.get("resource") if "provider" in document else None
+    if "resource" in document and not isinstance(stored_resource, dict):
+        return "missing_identity", "The stored deployment resource identity is invalid.", None
+    legacy_id = document.get("container_id") if not isinstance(stored_resource, dict) else None
+    legacy_name = document.get("container_name") if not isinstance(stored_resource, dict) else None
     if (
-        not observation.identity_verified
-        or observation.container_name != expected_name
+        inspection.identity_verified is not True
+        or resource.provider != provider_name
         or (
-            document.get("container_id") is not None
-            and observation.container_id != document.get("container_id")
+            isinstance(stored_resource, dict)
+            and (
+                resource.resource_id != stored_resource.get("id")
+                or resource.name != stored_resource.get("name")
+                or resource.scope != stored_resource.get("scope")
+            )
         )
+        or (legacy_id is not None and resource.resource_id != legacy_id)
+        or (legacy_name is not None and resource.name != legacy_name)
+        or (not isinstance(stored_resource, dict) and legacy_id is None
+            and legacy_name is not None and resource.name != f"deploysphere-{document['_id']}")
     ):
-        return "identity_mismatch", "Docker identity or ownership labels did not match.", observation
+        return "identity_mismatch", "Provider resource identity or ownership did not match.", inspection
 
-    state = observation.state
+    state = inspection.state
     status = document.get("status")
     if state == "running":
         if status != "running":
-            return "state_mismatch", "Docker is running while the deployment record is not running.", observation
+            return "state_mismatch", "The provider reports a running resource while the deployment record is not running.", inspection
         expected_port = document.get("container_port")
-        expected_key = f"{expected_port}/tcp"
-        configured = observation.port_bindings
         if (
             not _valid_port(expected_port)
-            or not isinstance(configured, dict)
-            or list(configured) != [expected_key]
+            or inspection.application_port != expected_port
+            or inspection.proxy_target_verified is not True
         ):
-            return "state_mismatch", "The configured TCP container port does not match the deployment record.", observation
-        configured_bindings = configured[expected_key]
-        if (
-            not isinstance(configured_bindings, list)
-            or len(configured_bindings) != 1
-            or not isinstance(configured_bindings[0], dict)
-            or configured_bindings[0].get("HostIp") != "127.0.0.1"
-            or configured_bindings[0].get("HostPort") != ""
-        ):
-            return "state_mismatch", "Docker is not configured for one dynamic loopback binding.", observation
-
-        network_ports = observation.network_ports
-        if (
-            not isinstance(network_ports, dict)
-            or list(network_ports) != [expected_key]
-        ):
-            return "state_mismatch", "Docker did not report exactly the expected runtime TCP mapping.", observation
-        actual_bindings = network_ports[expected_key]
-        if (
-            not isinstance(actual_bindings, list)
-            or len(actual_bindings) != 1
-            or not isinstance(actual_bindings[0], dict)
-        ):
-            return "state_mismatch", "Docker did not report exactly one runtime host binding.", observation
-        binding = actual_bindings[0]
-        host_port = binding.get("HostPort")
-        if (
-            binding.get("HostIp") != "127.0.0.1"
-            or not isinstance(host_port, str)
-            or not host_port.isascii()
-            or not host_port.isdigit()
-            or len(host_port) > 5
-            or not _valid_port(int(host_port))
-        ):
-            return "state_mismatch", "The runtime host binding is not a valid loopback port.", observation
-        actual_port = int(host_port)
+            return "state_mismatch", "The provider's application port or binding does not match the deployment record.", inspection
+        target = inspection.proxy_target
         if (
             not _valid_port(document.get("allocated_port"))
-            or actual_port != document.get("allocated_port")
+            or target is None
+            or not target.is_valid()
+            or (document.get("provider", "docker") == "docker" and target.host != "127.0.0.1")
+            or target.port != document.get("allocated_port")
             or document.get("deployment_url")
-            != f"http://127.0.0.1:{document.get('allocated_port')}"
+            != f"{target.scheme}://{target.host}:{target.port}"
         ):
-            return "state_mismatch", "The runtime port does not agree with the persisted port and URL.", observation
+            return "state_mismatch", "The provider target does not agree with the persisted port and URL.", inspection
         return (
             "running_verified",
-            "Docker identity and runtime loopback binding are verified; application health is not implied.",
-            observation,
+            "Provider identity and runtime binding are verified; application health is not implied.",
+            inspection,
         )
 
-    if state == "exited":
+    if state in {"exited", "stopped"}:
         if status in {
             "queued",
             "creating",
@@ -184,23 +188,20 @@ def _observation_classification(
             "restarting",
             "checking_ready",
         }:
-            return "state_mismatch", "Docker is exited while the deployment record indicates another state.", observation
-        return "exited_verified", "Docker reports the identity-verified container as exited.", observation
+            return "state_mismatch", "The provider reports an exited resource while the deployment record indicates another state.", inspection
+        return "exited_verified", "The provider reports the identity-verified resource as exited.", inspection
 
     if state == "created":
         if status in {"queued", "running", "stopping", "restarting", "checking_ready"}:
-            return "state_mismatch", "Docker is created while the deployment record indicates another state.", observation
-        return "created_verified", "Docker reports the identity-verified container as created.", observation
+            return "state_mismatch", "The provider reports a created resource while the deployment record indicates another state.", inspection
+        return "created_verified", "The provider reports the identity-verified resource as created.", inspection
 
-    return "unsupported_state", "Docker reported an unsupported container state.", observation
+    return "unsupported_state", "The provider reported an unsupported resource state.", inspection
 
 
 def _inspect_one(database, document: dict) -> dict:
     deployment_id = document.get("_id")
     project_id = document.get("project_id")
-    expected_name = (
-        f"deploysphere-{deployment_id}" if isinstance(deployment_id, ObjectId) else None
-    )
     if (
         not isinstance(deployment_id, ObjectId)
         or not isinstance(project_id, ObjectId)
@@ -209,32 +210,54 @@ def _inspect_one(database, document: dict) -> dict:
         or not ATTEMPT_ID_PATTERN.fullmatch(document["attempt_id"])
     ):
         return _result(document, "missing_identity", "Required deployment identity fields are missing or invalid.")
-    if document.get("container_name") != expected_name:
-        return _result(document, "identity_mismatch", "The stored container name is not deterministic for this deployment.")
-    container_id = document.get("container_id")
-    if container_id is not None and (
-        not isinstance(container_id, str)
-        or not CONTAINER_ID_PATTERN.fullmatch(container_id)
-    ):
-        return _result(document, "missing_identity", "The stored container ID is not a full Docker ID.")
+    provider_name = document.get("provider", "docker")
+    if not isinstance(provider_name, str):
+        return _result(document, "missing_identity", "The stored provider is invalid.")
+    stored_resource = document.get("resource") if "provider" in document else None
+    if "resource" in document and not isinstance(stored_resource, dict):
+        return _result(document, "missing_identity", "The stored provider resource identity is invalid.")
+    resource = None
+    if isinstance(stored_resource, dict):
+        resource = DeploymentResourceIdentity(
+            provider_name,
+            stored_resource.get("id"),
+            stored_resource.get("name"),
+            stored_resource.get("scope"),
+        )
+    elif provider_name == "docker":
+        container_id = document.get("container_id")
+        resource_name = document.get("container_name")
+        expected_name = f"deploysphere-{deployment_id}"
+        if resource_name != expected_name:
+            return _result(document, "identity_mismatch", "The legacy Docker name does not match the deployment record.")
+        if container_id is not None:
+            resource = DeploymentResourceIdentity(provider_name, container_id, resource_name)
+    if resource is not None and not resource.is_valid():
+        return _result(document, "missing_identity", "The stored provider resource identity is invalid.")
 
     try:
-        inspection = docker_runtime.inspect_container_for_startup(
-            container_id=container_id,
-            container_name=expected_name,
-            project_id=project_id,
-            deployment_id=deployment_id,
+        provider = (
+            deployment_provider.get_provider()
+            if provider_name == "docker"
+            else deployment_provider.get_provider(provider_name)
+        )
+        inspection = provider.inspect_for_startup(
+            resource, project_id, deployment_id,
+            document.get("container_port"), document.get("allocated_port"),
+            document.get("deployment_url"),
         )
     except Exception:
         logger.exception(
             "Startup inspection raised unexpectedly for deployment.",
             extra={"deployment_id": str(deployment_id)},
         )
-        inspection = docker_runtime.StartupContainerInspection(
-            error=docker_runtime.RuntimeError(
+        inspection = DeploymentInspection(
+            outcome="indeterminate",
+            resource=resource,
+            error=ProviderError(
                 "inspection_inconclusive",
-                "The container inspection raised an unexpected error.",
-            )
+                "The provider inspection raised an unexpected error.",
+            ),
         )
 
     try:
@@ -242,21 +265,21 @@ def _inspect_one(database, document: dict) -> dict:
             return _result(
                 document,
                 "stale_database_snapshot",
-                "The deployment record changed or disappeared during Docker inspection.",
-                inspection.observation,
+                "The deployment record changed or disappeared during provider inspection.",
+                inspection,
             )
     except PyMongoError:
         return _result(
             document,
             "inspection_inconclusive",
             "MongoDB could not verify the deployment snapshot after Docker inspection.",
-            inspection.observation,
+            inspection,
         )
 
-    classification, reason, observation = _observation_classification(
+    classification, reason, inspection = _observation_classification(
         document, inspection
     )
-    return _result(document, classification, reason, observation)
+    return _result(document, classification, reason, inspection)
 
 
 def inspect_active_deployments(database) -> dict:

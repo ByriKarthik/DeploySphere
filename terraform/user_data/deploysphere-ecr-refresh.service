@@ -1,0 +1,21 @@
+[Unit]
+Description=Refresh the DeploySphere ECR image-pull Secret
+Wants=network-online.target
+After=network-online.target k3s.service
+Requires=k3s.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+EnvironmentFile=/etc/default/deploysphere-ecr-refresh
+ExecStart=/usr/bin/python3 /usr/local/sbin/deploysphere-ecr-refresh.py
+TimeoutStartSec=120
+Restart=on-failure
+RestartSec=5min
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+

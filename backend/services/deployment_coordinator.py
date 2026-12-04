@@ -1,9 +1,12 @@
-"""Coordinate container deployment reservations, Docker execution, and MongoDB persistence."""
+"""Coordinate deployment reservations, provider operations, and MongoDB persistence."""
 
 from datetime import datetime, timezone
+from http.client import HTTPConnection
 import re
+import time
 from typing import Literal
 from uuid import uuid4
+from urllib.parse import urlsplit
 
 from bson import ObjectId
 from pymongo import ReturnDocument
@@ -11,15 +14,31 @@ from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from backend.database.initialize import ACTIVE_DEPLOYMENT_STATUSES
-from backend.services import docker_runtime
+from backend.services import deployment_provider, docker_runtime  # legacy test patch point
+from backend.services.deployment_provider import (
+    ApplicationProxyTarget,
+    DeploymentInspection,
+    DeploymentResourceIdentity,
+    ProviderError,
+)
 
 IMAGE_TAG_PATTERN = re.compile(r"^deploysphere/build:[a-f0-9]{32}$")
+IMAGE_ID_PATTERN = re.compile(r"^sha256:[a-f0-9]{64}$")
+ECR_IMAGE_REFERENCE_PATTERN = re.compile(
+    r"^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$"
+)
 ERROR_CODE_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 ATTEMPT_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 RECONCILIATION_ERROR_CODE = "deployment_reconciled_failed"
 RECONCILIATION_ERROR_MESSAGE = (
     "Manually reconciled as failed after the deployment container was verified as not running."
 )
+READINESS_ATTEMPTS = 5
+DEFAULT_PROVIDER_TIMEOUT_SECONDS = 60
+READINESS_REQUEST_TIMEOUT_SECONDS = 1
+READINESS_RETRY_DELAY_SECONDS = 1
+CHECKING_READY_RECOVERY_SECONDS = 60
+HEALTH_PATH_PATTERN = re.compile(r"^/(?!/)[^\\\s\r\n\x00-\x1f\x7f#]{0,254}$")
 
 
 class DeploymentRequestError(Exception):
@@ -73,6 +92,360 @@ def _validate_port(port: object) -> int:
     return port
 
 
+def _validate_health_path(path: object) -> str:
+    """Accept one bounded origin-form HTTP path, defaulting to the app root."""
+    if path is None:
+        return "/"
+    if not isinstance(path, str) or len(path) > 255 or not HEALTH_PATH_PATTERN.fullmatch(path):
+        raise DeploymentRequestError(
+            "invalid_health_path",
+            "health_path must be a local URL path beginning with one slash and no fragment or control characters.",
+            422,
+        )
+    parsed = urlsplit(path)
+    if (
+        parsed.scheme
+        or parsed.netloc
+        or re.search(r"%(?![0-9a-fA-F]{2})", path)
+        or not path.isascii()
+    ):
+        raise DeploymentRequestError(
+            "invalid_health_path",
+            "health_path must be a well-formed local URL path.",
+            422,
+        )
+    return path
+
+
+def _readiness_request(allocated_port: int, health_path: str) -> bool:
+    """Make one bounded HTTP readiness request for local Docker mode."""
+    connection = HTTPConnection(
+        "127.0.0.1", allocated_port, timeout=READINESS_REQUEST_TIMEOUT_SECONDS
+    )
+    try:
+        connection.request("GET", health_path, headers={"Connection": "close"})
+        return 200 <= connection.getresponse().status < 300
+    finally:
+        connection.close()
+
+
+def _check_readiness(
+    allocated_port: int,
+    health_path: str,
+    *,
+    resource: DeploymentResourceIdentity | None = None,
+    project_id: ObjectId | None = None,
+    deployment_id: ObjectId | None = None,
+    container_port: int | None = None,
+    provider=None,
+) -> bool:
+    """Poll readiness through the selected runtime provider."""
+    for attempt in range(READINESS_ATTEMPTS):
+        try:
+            selected_provider = provider or deployment_provider.get_provider()
+            result = selected_provider.readiness(
+                allocated_port, health_path, resource=resource,
+                project_id=project_id, deployment_id=deployment_id,
+                application_port=container_port,
+                fallback=_readiness_request,
+            )
+            if result.ready:
+                return True
+        except Exception:
+            # Startup races and transient HTTP errors are retried within a fixed bound.
+            pass
+        if attempt + 1 < READINESS_ATTEMPTS:
+            time.sleep(READINESS_RETRY_DELAY_SECONDS)
+    return False
+
+
+def _check_deployment_readiness(deployment: dict, allocated_port: int, health_path: str) -> bool:
+    """Pass the stored runtime identity to provider readiness checks."""
+    provider = _provider_for_deployment(deployment)
+    if not provider.readiness_requires_resource():
+        return _check_readiness(allocated_port, health_path)
+    return _check_readiness(
+        allocated_port, health_path,
+        resource=_resource_identity(deployment),
+        project_id=deployment.get("project_id"),
+        deployment_id=deployment.get("_id"),
+        container_port=deployment.get("container_port"),
+        provider=provider,
+    )
+
+
+def _provider_for_name(provider_name: str):
+    if provider_name == "docker":
+        return deployment_provider.get_provider()
+    return deployment_provider.get_provider(provider_name)
+
+
+def _provider_for_deployment(deployment: dict):
+    provider_name = deployment.get("provider", "docker")
+    if not isinstance(provider_name, str):
+        raise ValueError("Invalid stored deployment provider.")
+    return _provider_for_name(provider_name)
+
+
+def _resource_identity(deployment: dict) -> DeploymentResourceIdentity | None:
+    """Read neutral identity first, falling back to legacy Docker fields."""
+    has_provider = "provider" in deployment
+    stored = deployment.get("resource") if has_provider else None
+    if isinstance(stored, dict):
+        resource_id = stored.get("id")
+        name = stored.get("name")
+        scope = stored.get("scope")
+    elif deployment.get("provider", "docker") == "docker":
+        resource_id = deployment.get("container_id")
+        expected_name = f"deploysphere-{deployment.get('_id')}"
+        name = deployment.get("container_name") or expected_name
+        if name != expected_name:
+            return None
+        scope = None
+    else:
+        return None
+    if not isinstance(resource_id, str) or not isinstance(name, str):
+        return None
+    identity = DeploymentResourceIdentity(
+        provider=deployment.get("provider", "docker"),
+        resource_id=resource_id,
+        name=name,
+        scope=scope,
+    )
+    try:
+        selected_provider = _provider_for_name(identity.provider)
+    except (ValueError, TypeError):
+        return None
+    return identity if identity.is_valid() and identity.provider == selected_provider.name else None
+
+
+def _stored_resource(resource: DeploymentResourceIdentity) -> dict:
+    value = {"id": resource.resource_id, "name": resource.name}
+    if resource.scope is not None:
+        value["scope"] = resource.scope
+    return value
+
+
+def _deployment_identity_filter(
+    deployment: dict,
+    *,
+    expected_resources: tuple[DeploymentResourceIdentity | None, ...] | None = None,
+) -> dict:
+    """Build an atomic identity predicate, preferring neutral fields over legacy aliases."""
+    query = {
+        "_id": deployment.get("_id"),
+        "project_id": deployment.get("project_id"),
+        "attempt_id": deployment.get("attempt_id"),
+    }
+    provider_name = deployment.get("provider")
+    if provider_name is None and "provider" not in deployment:
+        # Old documents have no provider/resource and remain Docker records.
+        query["provider"] = {"$exists": False}
+        name = deployment.get("container_name")
+        if isinstance(name, str):
+            query["container_name"] = name
+        else:
+            query["container_name"] = {"$exists": False}
+        container_id = deployment.get("container_id")
+        query["container_id"] = (
+            container_id if isinstance(container_id, str) else {"$exists": False}
+        )
+        return query
+
+    if provider_name not in {"docker", "kubernetes"}:
+        # An unknown provider can never match an operation's identity predicate.
+        query["provider"] = "__invalid_provider__"
+        return query
+    query["provider"] = provider_name
+
+    stored_resource = deployment.get("resource")
+    if expected_resources is None:
+        if isinstance(stored_resource, dict):
+            expected_resources = (
+                DeploymentResourceIdentity(
+                    provider_name,
+                    stored_resource.get("id"),
+                    stored_resource.get("name"),
+                    stored_resource.get("scope"),
+                ),
+            )
+        else:
+            query["resource"] = {"$exists": False}
+            return query
+
+    alternatives = []
+    for resource in expected_resources:
+        if resource is None:
+            alternatives.append({"resource": {"$exists": False}})
+            continue
+        if not resource.is_valid() or resource.provider != provider_name:
+            continue
+        fields = {
+            "resource.id": resource.resource_id,
+            "resource.name": resource.name,
+            "resource.scope": resource.scope
+            if resource.scope is not None
+            else {"$exists": False},
+        }
+        alternatives.append(fields)
+    if not alternatives:
+        query["resource.id"] = "__invalid_resource__"
+    elif len(alternatives) == 1:
+        query.update(alternatives[0])
+    else:
+        query["$or"] = alternatives
+    return query
+
+
+def _verified_runtime_identity(
+    result: DeploymentInspection,
+    project_id: ObjectId,
+    deployment_id: ObjectId,
+    resource: DeploymentResourceIdentity,
+) -> bool:
+    """Require the exact provider resource and its verified ownership."""
+    try:
+        selected_name = _provider_for_name(resource.provider).name
+    except (ValueError, TypeError):
+        return False
+    return (
+        result.outcome == "succeeded"
+        and result.resource == resource
+        and resource.provider == selected_name
+        and result.identity_verified is True
+    )
+
+
+def _inspect_stored_container(
+    deployment: dict,
+    project_id: ObjectId,
+    deployment_id: ObjectId,
+    timeout_seconds: int,
+) -> DeploymentInspection:
+    """Inspect the stored provider resource; convert unexpected errors safely."""
+    provider = _provider_for_deployment(deployment)
+    resource = _resource_identity(deployment)
+    if resource is None or not resource.is_valid():
+        return DeploymentInspection(
+            outcome="failed", resource=resource, identity_verified=False,
+            error=ProviderError("missing_identity", "The stored deployment resource identity is invalid."),
+        )
+    try:
+        return provider.inspect(
+            resource, project_id, deployment_id, timeout_seconds
+        )
+    except Exception:
+        return DeploymentInspection(
+            outcome="indeterminate",
+            resource=resource,
+            error=ProviderError(
+                "inspection_inconclusive",
+                "The provider could not confirm the stored resource state.",
+            ),
+        )
+
+
+def _save_readiness_result(
+    database: Database,
+    deployment: dict,
+    *,
+    expected_status: str,
+    resource: DeploymentResourceIdentity,
+    allocated_port: int,
+    proxy_target: ApplicationProxyTarget,
+    health_path: str,
+) -> dict:
+    """Persist checking_ready, run bounded HTTP polling, and CAS the final state."""
+    deployment_id = deployment["_id"]
+    project_id = deployment["project_id"]
+    attempt_id = deployment["attempt_id"]
+    now = _now()
+    try:
+        identity_filter = _deployment_identity_filter(deployment)
+        identity_filter["status"] = expected_status
+        checking = database.deployments.find_one_and_update(
+            identity_filter,
+            {"$set": {
+                "status": "checking_ready",
+                "allocated_port": allocated_port,
+                "deployment_url": f"{proxy_target.scheme}://{proxy_target.host}:{proxy_target.port}",
+                "health_path": health_path,
+                "health_status": "pending",
+                "updated_at": now,
+            }},
+            return_document=ReturnDocument.AFTER,
+        )
+    except PyMongoError as error:
+        _emergency_mark_unknown(
+            database.deployments,
+            identity_document=deployment,
+            expected_resources=(resource,),
+            expected_statuses=(expected_status, "checking_ready"),
+            code="mongodb_persistence_failed",
+            message="Failed to persist readiness-check state after container start.",
+        )
+        raise DeploymentStoreError("MongoDB could not persist readiness-check state.") from error
+    if checking is None:
+        raise DeploymentConflictError(
+            "deployment_superseded",
+            "The deployment changed before readiness could be checked.",
+        )
+
+    try:
+        ready = _check_deployment_readiness(deployment, allocated_port, health_path)
+    except Exception:
+        ready = False
+
+    checked_at = _now()
+    if ready:
+        fields = {
+            "status": "running",
+            "health_status": "ready",
+            "health_checked_at": checked_at,
+            "started_at": checked_at,
+            "updated_at": checked_at,
+        }
+        update = {"$set": fields, "$unset": {"error": ""}}
+    else:
+        fields = {
+            "status": "unknown",
+            "health_status": "failed",
+            "health_checked_at": checked_at,
+            "updated_at": checked_at,
+            "error": {
+                "code": "readiness_check_failed",
+                "message": "The container is running, but its application did not pass the readiness check. The deployment remains reserved until it is reconciled.",
+                "occurred_at": checked_at,
+            },
+        }
+        update = {"$set": fields}
+
+    try:
+        identity_filter = _deployment_identity_filter(deployment)
+        identity_filter["status"] = "checking_ready"
+        completed = database.deployments.find_one_and_update(
+            identity_filter,
+            update,
+            return_document=ReturnDocument.AFTER,
+        )
+    except PyMongoError as error:
+        _emergency_mark_unknown(
+            database.deployments,
+            identity_document=deployment,
+            expected_resources=(resource,),
+            expected_statuses=("checking_ready", "unknown"),
+            code="mongodb_persistence_failed",
+            message="The readiness result could not be saved; deployment state remains reserved.",
+        )
+        raise DeploymentStoreError("MongoDB could not persist the readiness result.") from error
+    if completed is None:
+        raise DeploymentConflictError(
+            "deployment_superseded",
+            "The deployment changed while readiness was being checked.",
+        )
+    return completed
+
+
 def _validate_idempotency_key(key: object) -> str:
     if not isinstance(key, str) or not (1 <= len(key) <= 128):
         raise DeploymentRequestError(
@@ -98,7 +471,7 @@ def _validate_timeout(timeout: object) -> int:
 
 
 def _safe_error(
-    error: docker_runtime.RuntimeError | None,
+    error: ProviderError | None,
     *,
     default_code: str,
     default_message: str,
@@ -121,10 +494,9 @@ def _safe_error(
 def _emergency_mark_unknown(
     collection,
     *,
-    deployment_id: ObjectId,
-    attempt_id: str,
+    identity_document: dict,
+    expected_resources: tuple[DeploymentResourceIdentity | None, ...],
     expected_statuses: tuple[str, ...],
-    container_id: str | None,
     code: str,
     message: str,
 ) -> None:
@@ -140,14 +512,18 @@ def _emergency_mark_unknown(
             },
             "updated_at": now,
         }
-        if container_id:
-            fields["container_id"] = container_id
+        identity_filter = _deployment_identity_filter(
+            identity_document, expected_resources=expected_resources
+        )
+        identity_filter["status"] = {"$in": expected_statuses}
+        resource = next((item for item in expected_resources if item is not None), None)
+        if resource is not None:
+            fields["resource"] = _stored_resource(resource)
+            if resource.provider == "docker":
+                fields["container_id"] = resource.resource_id
+                fields["container_name"] = resource.name
         collection.update_one(
-            {
-                "_id": deployment_id,
-                "attempt_id": attempt_id,
-                "status": {"$in": expected_statuses},
-            },
+            identity_filter,
             {"$set": fields},
         )
     except Exception:
@@ -158,14 +534,14 @@ def _emergency_mark_unknown(
 def _update_status(
     collection,
     *,
-    deployment_id: ObjectId,
-    attempt_id: str,
+    identity_document: dict,
     expected_status: str,
     target_status: str,
     extra_fields: dict | None = None,
     unset_fields: tuple[str, ...] = (),
     now: datetime,
 ) -> dict:
+    """Change lifecycle status only while the complete stored identity matches."""
     fields = {"status": target_status, "updated_at": now}
     if extra_fields:
         fields.update(extra_fields)
@@ -173,12 +549,10 @@ def _update_status(
         update = {"$set": fields}
         if unset_fields:
             update["$unset"] = {field: "" for field in unset_fields}
+        identity_filter = _deployment_identity_filter(identity_document)
+        identity_filter["status"] = expected_status
         updated = collection.find_one_and_update(
-            {
-                "_id": deployment_id,
-                "attempt_id": attempt_id,
-                "status": expected_status,
-            },
+            identity_filter,
             update,
             return_document=ReturnDocument.AFTER,
         )
@@ -264,6 +638,8 @@ def _reserve_deployment(
     build: dict,
     container_port: int,
     idempotency_key: str,
+    health_path: str = "/",
+    provider_name: str = "docker",
 ) -> tuple[dict, bool]:
     """Reserve a new deployment record or return an idempotent replay."""
     try:
@@ -278,6 +654,8 @@ def _reserve_deployment(
         if (
             existing.get("image_build_id") == build["_id"]
             and existing.get("container_port") == container_port
+            and existing.get("health_path", "/") == health_path
+            and existing.get("provider", "docker") == provider_name
         ):
             return existing, True
         raise DeploymentConflictError(
@@ -288,8 +666,28 @@ def _reserve_deployment(
 
     deployment_id = ObjectId()
     attempt_id = uuid4().hex
-    container_name = f"deploysphere-{deployment_id}"
     now = _now()
+    if provider_name == "kubernetes":
+        image_reference = build.get("ecr_image_reference")
+        image_digest = build.get("ecr_image_digest")
+        if (
+            not isinstance(image_reference, str)
+            or not ECR_IMAGE_REFERENCE_PATTERN.fullmatch(image_reference)
+            or not isinstance(image_digest, str)
+            or not IMAGE_ID_PATTERN.fullmatch(image_digest)
+            or not image_reference.endswith(f"@{image_digest}")
+        ):
+            raise DeploymentRequestError(
+                "ecr_image_required",
+                "Kubernetes deployments require an image published to ECR by immutable digest.",
+                409,
+            )
+    else:
+        image_reference = build.get("image_id")
+        if not isinstance(image_reference, str) or not IMAGE_ID_PATTERN.fullmatch(image_reference):
+            # Older Docker builds may not have retained a local image ID.
+            # Their unique generated tag remains the compatibility fallback.
+            image_reference = build["image_tag"]
     record = {
         "_id": deployment_id,
         "project_id": project_id,
@@ -299,13 +697,17 @@ def _reserve_deployment(
         "attempt_id": attempt_id,
         "idempotency_key": idempotency_key,
         "status": "queued",
+        "provider": provider_name,
         "commit_hash": build.get("commit_hash"),
-        "docker_image": build["image_tag"],
-        "container_name": container_name,
+        "image_reference": image_reference,
         "container_port": container_port,
+        "health_path": health_path,
+        "health_status": "pending",
         "created_at": now,
         "updated_at": now,
     }
+    if provider_name == "docker":
+        record["docker_image"] = build["image_tag"]
 
     try:
         database.deployments.insert_one(record)
@@ -323,6 +725,8 @@ def _reserve_deployment(
             if (
                 existing.get("image_build_id") == build["_id"]
                 and existing.get("container_port") == container_port
+                and existing.get("health_path", "/") == health_path
+                and existing.get("provider", "docker") == provider_name
             ):
                 return existing, True
             raise DeploymentConflictError(
@@ -347,7 +751,9 @@ def deploy_project(
     container_port: int,
     idempotency_key: str,
     *,
-    timeout_seconds: int = docker_runtime.DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    timeout_seconds: int = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+    health_path: str = "/",
+    provider: str = "docker",
 ) -> tuple[dict, bool]:
     """Validate, reserve, create, start, and persist one container deployment."""
     p_id = _normalize_object_id(project_id, "project_id", 400)
@@ -357,25 +763,38 @@ def deploy_project(
     port = _validate_port(container_port)
     key = _validate_idempotency_key(idempotency_key)
     timeout = _validate_timeout(timeout_seconds)
+    validated_health_path = _validate_health_path(health_path)
+    if provider not in {"docker", "kubernetes"}:
+        raise DeploymentRequestError("invalid_provider", "provider must be docker or kubernetes.", 422)
+    selected_provider = _provider_for_name(provider)
+    if not getattr(selected_provider, "available", True):
+        raise DeploymentRequestError(
+            "provider_unavailable",
+            "Kubernetes deployment is an integration in progress and is not available yet.",
+            501,
+        )
 
     _, build = _load_deployment_inputs(database, p_id, b_id)
-    reservation, is_replay = _reserve_deployment(database, p_id, build, port, key)
+    reservation, is_replay = _reserve_deployment(
+        database, p_id, build, port, key, validated_health_path, provider
+    )
     if is_replay:
         return reservation, True
 
     deployment_id = reservation["_id"]
     attempt_id = reservation["attempt_id"]
     image_tag = build["image_tag"]
+    provider_image_reference = (
+        reservation["image_reference"] if provider == "kubernetes" else image_tag
+    )
 
     # Stage A: Begin creation (queued -> creating)
     now = _now()
     try:
+        identity_filter = _deployment_identity_filter(reservation)
+        identity_filter["status"] = "queued"
         creating_doc = database.deployments.find_one_and_update(
-            {
-                "_id": deployment_id,
-                "attempt_id": attempt_id,
-                "status": "queued",
-            },
+            identity_filter,
             {"$set": {"status": "creating", "updated_at": now}},
             return_document=ReturnDocument.AFTER,
         )
@@ -391,23 +810,17 @@ def deploy_project(
 
     # Stage B: Create container
     try:
-        create_result = docker_runtime.create_container(
-            image_tag=image_tag,
-            project_id=p_id,
-            deployment_id=deployment_id,
-            container_port=port,
-            timeout_seconds=timeout,
+        create_result = selected_provider.deploy(
+            provider_image_reference, p_id, deployment_id, port, timeout
         )
     except Exception:
-        create_result = docker_runtime.RuntimeResult(
-            operation="create",
+        create_result = DeploymentInspection(
             outcome="indeterminate",
-            container_id=None,
-            container_name=reservation["container_name"],
-            container_port=port,
-            error=docker_runtime.RuntimeError(
+            resource=None,
+            application_port=port,
+            error=ProviderError(
                 "docker_outcome_indeterminate",
-                "The Docker container creation ended unexpectedly; its daemon outcome is unknown.",
+                "The deployment resource creation ended unexpectedly; its outcome is unknown.",
             ),
         )
 
@@ -421,8 +834,7 @@ def deploy_project(
         )
         return _update_status(
             database.deployments,
-            deployment_id=deployment_id,
-            attempt_id=attempt_id,
+            identity_document=creating_doc,
             expected_status="creating",
             target_status="failed",
             extra_fields={"error": error_info},
@@ -438,12 +850,18 @@ def deploy_project(
             occurred_at=now,
         )
         extra = {"error": error_info}
-        if create_result.container_id:
-            extra["container_id"] = create_result.container_id
+        if (
+            create_result.resource
+            and create_result.resource.is_valid()
+            and create_result.resource.provider == provider
+        ):
+            extra["resource"] = _stored_resource(create_result.resource)
+            if provider == "docker":
+                extra["container_id"] = create_result.resource.resource_id
+                extra["container_name"] = create_result.resource.name
         return _update_status(
             database.deployments,
-            deployment_id=deployment_id,
-            attempt_id=attempt_id,
+            identity_document=creating_doc,
             expected_status="creating",
             target_status="unknown",
             extra_fields=extra,
@@ -451,18 +869,17 @@ def deploy_project(
         ), False
 
     # Stage C: Persist container identity before start (creating -> starting)
-    container_id = create_result.container_id
-    if not container_id:
+    resource = create_result.resource
+    if resource is None or not resource.is_valid() or resource.provider != selected_provider.name:
         now = _now()
         error_info = {
-            "code": "invalid_docker_response",
-            "message": "Docker reported creation success but returned no container ID.",
+            "code": "invalid_provider_response",
+            "message": "The provider reported success but returned no valid resource identity.",
             "occurred_at": now,
         }
         return _update_status(
             database.deployments,
-            deployment_id=deployment_id,
-            attempt_id=attempt_id,
+            identity_document=creating_doc,
             expected_status="creating",
             target_status="unknown",
             extra_fields={"error": error_info},
@@ -471,30 +888,27 @@ def deploy_project(
 
     now = _now()
     try:
+        identity_filter = _deployment_identity_filter(creating_doc)
+        identity_filter["status"] = "creating"
+        identity_fields = {"status": "starting", "resource": _stored_resource(resource), "updated_at": now}
+        if provider == "docker":
+            identity_fields["container_id"] = resource.resource_id
+            identity_fields["container_name"] = resource.name
         starting_doc = database.deployments.find_one_and_update(
-            {
-                "_id": deployment_id,
-                "attempt_id": attempt_id,
-                "status": "creating",
-            },
-            {"$set": {
-                "status": "starting",
-                "container_id": container_id,
-                "updated_at": now,
-            }},
+            identity_filter,
+            {"$set": identity_fields},
             return_document=ReturnDocument.AFTER,
         )
     except PyMongoError as error:
         _emergency_mark_unknown(
             database.deployments,
-            deployment_id=deployment_id,
-            attempt_id=attempt_id,
+            identity_document=creating_doc,
+            expected_resources=(None, resource),
             expected_statuses=("creating", "starting"),
-            container_id=container_id,
             code="mongodb_persistence_failed",
-            message="Failed to persist container ID before starting.",
+            message="Failed to persist provider resource identity before starting.",
         )
-        raise DeploymentStoreError("MongoDB could not persist container ID before start.") from error
+        raise DeploymentStoreError("MongoDB could not persist provider resource identity before start.") from error
 
     if starting_doc is None:
         raise DeploymentConflictError(
@@ -505,127 +919,96 @@ def deploy_project(
 
     # Stage D: Start container
     try:
-        start_result = docker_runtime.start_container(
-            container_id=container_id,
-            project_id=p_id,
-            deployment_id=deployment_id,
-            timeout_seconds=timeout,
+        start_result = selected_provider.start(
+            resource, p_id, deployment_id, timeout
         )
     except Exception:
-        start_result = docker_runtime.RuntimeResult(
-            operation="start",
+        start_result = DeploymentInspection(
             outcome="indeterminate",
-            container_id=container_id,
-            container_name=reservation["container_name"],
-            container_port=port,
-            error=docker_runtime.RuntimeError(
+            resource=resource,
+            application_port=port,
+            error=ProviderError(
                 "docker_outcome_indeterminate",
-                "The Docker start operation ended unexpectedly; its daemon outcome is unknown.",
+                "The deployment resource start operation ended unexpectedly; its outcome is unknown.",
             ),
         )
 
-    if start_result.outcome == "failed":
-        now = _now()
-        error_info = _safe_error(
-            start_result.error,
-            default_code="docker_command_failed",
-            default_message="Docker could not start the container.",
-            occurred_at=now,
+    exact_running_result = (
+        _verified_runtime_identity(start_result, p_id, deployment_id, resource)
+        and start_result.state == "running"
+        and start_result.proxy_target is not None
+        and start_result.proxy_target.is_valid()
+    )
+    if not exact_running_result:
+        # A nonzero/uncertain CLI result may still have been accepted by Docker.
+        # Inspect the stored full ID before deciding whether the reservation can
+        # be released or the application should be checked for readiness.
+        inspected = _inspect_stored_container(starting_doc, p_id, deployment_id, timeout)
+        exact_inspection = _verified_runtime_identity(
+            inspected, p_id, deployment_id, resource
         )
-        return _update_status(
-            database.deployments,
-            deployment_id=deployment_id,
-            attempt_id=attempt_id,
-            expected_status="starting",
-            target_status="failed",
-            extra_fields={"error": error_info},
-            now=now,
-        ), False
+        if exact_inspection and inspected.state == "running" and inspected.proxy_target is not None and inspected.proxy_target.is_valid():
+            start_result = inspected
+        elif exact_inspection and inspected.state in {"created", "exited"}:
+            now = _now()
+            error_info = _safe_error(
+                start_result.error,
+                default_code="docker_command_failed",
+                default_message="Docker did not start the verified container.",
+                occurred_at=now,
+            )
+            return _update_status(
+                database.deployments,
+                identity_document=starting_doc,
+                expected_status="starting",
+                target_status="failed",
+                extra_fields={"error": error_info},
+                now=now,
+            ), False
+        else:
+            now = _now()
+            error_info = _safe_error(
+                inspected.error or start_result.error,
+                default_code="docker_outcome_indeterminate",
+                default_message="Docker could not confirm the container start state.",
+                occurred_at=now,
+            )
+            return _update_status(
+                database.deployments,
+                identity_document=starting_doc,
+                expected_status="starting",
+                target_status="unknown",
+                extra_fields={"error": error_info, "health_status": "unknown"},
+                now=now,
+            ), False
 
-    if start_result.outcome == "indeterminate":
-        now = _now()
-        error_info = _safe_error(
-            start_result.error,
-            default_code="docker_outcome_indeterminate",
-            default_message="The Docker container start outcome is unknown.",
-            occurred_at=now,
-        )
-        return _update_status(
-            database.deployments,
-            deployment_id=deployment_id,
-            attempt_id=attempt_id,
-            expected_status="starting",
-            target_status="unknown",
-            extra_fields={"error": error_info},
-            now=now,
-        ), False
-
-    # Stage E: Verify running state & allocated host port
-    allocated_port = start_result.allocated_port
-    if (
-        allocated_port is None
-        or isinstance(allocated_port, bool)
-        or not isinstance(allocated_port, int)
-        or not (1 <= allocated_port <= 65535)
-        or start_result.state != "running"
-    ):
+    # Docker confirmed the exact owned container is running; only readiness can
+    # now make the deployment running in MongoDB.
+    if start_result.proxy_target is None or not start_result.proxy_target.is_valid():
         now = _now()
         error_info = {
             "code": "port_binding_unavailable",
-            "message": "The container is running but its allocated loopback port could not be verified.",
+            "message": "The running container's loopback port could not be verified.",
             "occurred_at": now,
         }
         return _update_status(
             database.deployments,
-            deployment_id=deployment_id,
-            attempt_id=attempt_id,
+            identity_document=starting_doc,
             expected_status="starting",
             target_status="unknown",
-            extra_fields={"error": error_info},
+            extra_fields={"error": error_info, "health_status": "unknown"},
             now=now,
         ), False
 
-    # Persist running state
-    deployment_url = f"http://127.0.0.1:{allocated_port}"
-    now = _now()
-    try:
-        running_doc = database.deployments.find_one_and_update(
-            {
-                "_id": deployment_id,
-                "attempt_id": attempt_id,
-                "status": "starting",
-            },
-            {"$set": {
-                "status": "running",
-                "allocated_port": allocated_port,
-                "deployment_url": deployment_url,
-                "started_at": now,
-                "updated_at": now,
-            }},
-            return_document=ReturnDocument.AFTER,
-        )
-    except PyMongoError as error:
-        _emergency_mark_unknown(
-            database.deployments,
-            deployment_id=deployment_id,
-            attempt_id=attempt_id,
-            expected_statuses=("starting",),
-            container_id=container_id,
-            code="mongodb_persistence_failed",
-            message="Failed to persist running state after starting container.",
-        )
-        raise DeploymentStoreError(
-            "MongoDB could not persist running state after container start."
-        ) from error
-
-    if running_doc is None:
-        raise DeploymentConflictError(
-            "deployment_superseded",
-            "The deployment attempt was superseded before running state could be persisted.",
-            409,
-        )
-
-    return running_doc, False
+    return _save_readiness_result(
+        database,
+        starting_doc,
+        expected_status="starting",
+        resource=resource,
+        allocated_port=start_result.proxy_target.port,
+        proxy_target=start_result.proxy_target,
+        health_path=validated_health_path,
+    ), False
 
 
 def get_deployment(
@@ -717,65 +1100,319 @@ def get_active_deployment(
         raise DeploymentStoreError("MongoDB query failed.") from error
 
 
-def reconcile_unknown_deployment_as_failed(
+def reconcile_unknown_deployment(
     database: Database,
     project_id: ObjectId | str,
     deployment_id: ObjectId | str,
-    container_id: str,
-    attempt_id: str,
+    *,
+    timeout_seconds: int = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
 ) -> dict:
-    """Release one verified, non-running unknown deployment without touching Docker."""
+    """Safely reconcile unknown or crash-stuck readiness records after inspection."""
     p_id = _normalize_object_id(project_id, "project_id")
     d_id = _normalize_object_id(deployment_id, "deployment_id")
-    if not isinstance(container_id, str) or not docker_runtime.CONTAINER_ID_PATTERN.fullmatch(
-        container_id
-    ):
-        raise DeploymentRequestError(
-            "invalid_container_id",
-            "container_id must be a full Docker container ID.",
-            422,
-        )
-    if not isinstance(attempt_id, str) or not ATTEMPT_ID_PATTERN.fullmatch(attempt_id):
-        raise DeploymentRequestError(
-            "invalid_attempt_id",
-            "attempt_id must be a valid deployment attempt ID.",
-            422,
+    timeout = _validate_timeout(timeout_seconds)
+    try:
+        deployment = database.deployments.find_one({"_id": d_id, "project_id": p_id})
+    except PyMongoError as error:
+        raise DeploymentStoreError("MongoDB could not load the deployment.") from error
+    if deployment is None:
+        raise DeploymentRequestError("deployment_not_found", "Deployment not found.", 404)
+    current_status = deployment.get("status")
+    if current_status not in {"unknown", "checking_ready"}:
+        raise DeploymentConflictError(
+            "deployment_reconciliation_conflict",
+            "Only an unknown or interrupted readiness deployment can be reconciled.",
         )
 
-    filter_document = {
-        "_id": d_id,
-        "project_id": p_id,
-        "status": "unknown",
-        "container_id": container_id,
-        "attempt_id": attempt_id,
-    }
+    attempt_id = deployment.get("attempt_id")
+    resource = _resource_identity(deployment)
+    if (
+        resource is None
+        or not resource.is_valid()
+        or not isinstance(attempt_id, str)
+        or not ATTEMPT_ID_PATTERN.fullmatch(attempt_id)
+    ):
+        raise DeploymentConflictError(
+            "deployment_identity_unavailable",
+            "The stored deployment identity is incomplete or inconsistent; it remains reserved.",
+        )
 
     now = _now()
+    identity_filter = _deployment_identity_filter(deployment)
+    identity_filter["status"] = current_status
+    if current_status == "checking_ready":
+        updated_at = deployment.get("updated_at")
+        if isinstance(updated_at, datetime):
+            comparable_updated_at = (
+                updated_at.replace(tzinfo=timezone.utc)
+                if updated_at.tzinfo is None
+                else updated_at
+            )
+            if (now - comparable_updated_at).total_seconds() < CHECKING_READY_RECOVERY_SECONDS:
+                raise DeploymentConflictError(
+                    "readiness_check_in_progress",
+                    "The readiness check was updated recently and may still be running. Try recovery again later.",
+                )
+        elif "updated_at" in deployment:
+            raise DeploymentConflictError(
+                "deployment_identity_unavailable",
+                "The readiness record timestamp is invalid; its reservation remains active.",
+            )
+        identity_filter["updated_at"] = updated_at if "updated_at" in deployment else {"$exists": False}
+        claim_update = {"$set": {"updated_at": now}}
+    else:
+        claim_update = {"$set": {
+            "status": "checking_ready",
+            "health_status": "pending",
+            "updated_at": now,
+        }}
+
+    # This compare-and-set claims one recovery attempt. The age bound is only
+    # used to avoid racing a live readiness request; Docker inspection, never
+    # elapsed time, determines whether a container is safe to release.
     try:
-        reconciled = database.deployments.find_one_and_update(
-            filter_document,
-            {
-                "$set": {
-                    "status": "failed",
-                    "updated_at": now,
-                    "error": {
-                        "code": RECONCILIATION_ERROR_CODE,
-                        "message": RECONCILIATION_ERROR_MESSAGE,
-                        "occurred_at": now,
-                    },
-                }
-            },
+        claimed = database.deployments.find_one_and_update(
+            identity_filter,
+            claim_update,
             return_document=ReturnDocument.AFTER,
         )
     except PyMongoError as error:
-        raise DeploymentStoreError("MongoDB could not reconcile the deployment.") from error
-
-    if reconciled is None:
+        raise DeploymentStoreError("MongoDB could not reserve deployment recovery.") from error
+    if claimed is None:
         raise DeploymentConflictError(
             "deployment_reconciliation_conflict",
-            "The deployment no longer matches the verified unknown deployment identity.",
+            "The deployment changed before recovery could be reserved.",
         )
-    return reconciled
+
+    inspection = _inspect_stored_container(deployment, p_id, d_id, timeout)
+    verified = _verified_runtime_identity(inspection, p_id, d_id, resource)
+    if verified and inspection.state == "running" and inspection.proxy_target is not None and inspection.proxy_target.is_valid():
+        try:
+            health_path = _validate_health_path(claimed.get("health_path", "/"))
+        except DeploymentRequestError:
+            health_path = None
+        if health_path is not None:
+            return _save_readiness_result(
+                database,
+                claimed,
+                expected_status="checking_ready",
+                resource=resource,
+                allocated_port=inspection.proxy_target.port,
+                proxy_target=inspection.proxy_target,
+                health_path=health_path,
+            )
+
+    confirmed_stopped = verified and inspection.state in {"created", "exited", "stopped"}
+    confirmed_missing = (
+        inspection.outcome == "failed"
+        and inspection.error is not None
+        and inspection.error.code in {"container_not_found", "resource_not_found"}
+    )
+    if confirmed_stopped or confirmed_missing:
+        now = _now()
+        try:
+            identity_filter = _deployment_identity_filter(claimed)
+            identity_filter["status"] = "checking_ready"
+            reconciled = database.deployments.find_one_and_update(
+                identity_filter,
+                {
+                    "$set": {
+                        "status": "failed",
+                        "health_status": "unknown",
+                        "updated_at": now,
+                        "error": {
+                            "code": RECONCILIATION_ERROR_CODE,
+                            "message": RECONCILIATION_ERROR_MESSAGE,
+                            "occurred_at": now,
+                        },
+                    }
+                },
+                return_document=ReturnDocument.AFTER,
+            )
+        except PyMongoError as error:
+            raise DeploymentStoreError("MongoDB could not reconcile the deployment.") from error
+        if reconciled is None:
+            raise DeploymentConflictError(
+                "deployment_reconciliation_conflict",
+                "The deployment changed during recovery; its reservation remains active.",
+            )
+        return reconciled
+
+    now = _now()
+    try:
+        identity_filter = _deployment_identity_filter(claimed)
+        identity_filter["status"] = "checking_ready"
+        retained = database.deployments.find_one_and_update(
+            identity_filter,
+            {"$set": {
+                "status": "unknown",
+                "health_status": "unknown",
+                "updated_at": now,
+                "error": {
+                    "code": "reconciliation_inconclusive",
+                    "message": "Docker could not verify a safe deployment state. The active reservation remains in place.",
+                    "occurred_at": now,
+                },
+            }},
+            return_document=ReturnDocument.AFTER,
+        )
+    except PyMongoError as error:
+        raise DeploymentStoreError("MongoDB could not retain the uncertain deployment state.") from error
+    if retained is None:
+        raise DeploymentConflictError(
+            "deployment_reconciliation_conflict",
+            "The deployment changed during recovery; its reservation remains active.",
+        )
+    return retained
+
+
+def _complete_restart(
+    database: Database,
+    deployment: dict,
+    runtime_result: DeploymentInspection,
+    *,
+    timeout_seconds: int,
+) -> dict:
+    """Resolve restart outcome from Docker and require application readiness."""
+    deployment_id = deployment["_id"]
+    project_id = deployment["project_id"]
+    resource = _resource_identity(deployment)
+    if resource is None or not resource.is_valid():
+        raise DeploymentConflictError(
+            "deployment_identity_unavailable",
+            "The deployment does not have a valid stored container ID.",
+        )
+
+    result = runtime_result
+    running_and_owned = (
+        _verified_runtime_identity(result, project_id, deployment_id, resource)
+        and result.state == "running"
+        and result.proxy_target is not None
+        and result.proxy_target.is_valid()
+    )
+    if not running_and_owned:
+        # A failed CLI result is not evidence that restart was not accepted.
+        result = _inspect_stored_container(
+            deployment, project_id, deployment_id, timeout_seconds
+        )
+        inspection_owned = _verified_runtime_identity(
+            result, project_id, deployment_id, resource
+        )
+        if inspection_owned and result.state in {"created", "exited", "stopped"}:
+            now = _now()
+            error = _safe_error(
+                runtime_result.error,
+                default_code="container_not_running",
+                default_message="Docker confirmed the container is not running after restart.",
+                occurred_at=now,
+            )
+            try:
+                return _update_status(
+                    database.deployments,
+                    identity_document=deployment,
+                    expected_status="restarting",
+                    target_status="stopped",
+                    extra_fields={
+                        "stopped_at": now,
+                        "health_status": "unknown",
+                        "error": error,
+                    },
+                    unset_fields=("allocated_port", "deployment_url"),
+                    now=now,
+                )
+            except DeploymentStoreError:
+                _emergency_mark_unknown(
+                    database.deployments,
+                    identity_document=deployment,
+                    expected_resources=(resource,),
+                    expected_statuses=("restarting",),
+                    code="mongodb_persistence_failed",
+                    message=(
+                        "Docker confirmed the container stopped after restart, but MongoDB "
+                        "could not persist that result."
+                    ),
+                )
+                raise
+
+    if not (
+        _verified_runtime_identity(result, project_id, deployment_id, resource)
+        and result.state == "running"
+        and result.proxy_target is not None
+        and result.proxy_target.is_valid()
+    ):
+        now = _now()
+        error = _safe_error(
+            result.error or runtime_result.error,
+            default_code="docker_outcome_indeterminate",
+            default_message="Docker could not confirm the container state after restart.",
+            occurred_at=now,
+        )
+        try:
+            return _update_status(
+                database.deployments,
+                identity_document=deployment,
+                expected_status="restarting",
+                target_status="unknown",
+                extra_fields={"error": error, "health_status": "unknown"},
+                now=now,
+            )
+        except DeploymentStoreError:
+            _emergency_mark_unknown(
+                database.deployments,
+                identity_document=deployment,
+                expected_resources=(resource,),
+                expected_statuses=("restarting",),
+                code="mongodb_persistence_failed",
+                message=(
+                    "Docker could not confirm the restart outcome, and MongoDB could not "
+                    "persist the uncertain state."
+                ),
+            )
+            raise
+
+    try:
+        health_path = _validate_health_path(deployment.get("health_path", "/"))
+    except DeploymentRequestError:
+        now = _now()
+        try:
+            return _update_status(
+                database.deployments,
+                identity_document=deployment,
+                expected_status="restarting",
+                target_status="unknown",
+                extra_fields={
+                    "health_status": "unknown",
+                    "error": {
+                        "code": "invalid_stored_health_path",
+                        "message": "The stored readiness path is invalid; the running container remains reserved.",
+                        "occurred_at": now,
+                    },
+                },
+                now=now,
+            )
+        except DeploymentStoreError:
+            _emergency_mark_unknown(
+                database.deployments,
+                identity_document=deployment,
+                expected_resources=(resource,),
+                expected_statuses=("restarting",),
+                code="mongodb_persistence_failed",
+                message=(
+                    "The running container has an invalid readiness path, and MongoDB "
+                    "could not persist the uncertain deployment state."
+                ),
+            )
+            raise
+
+    return _save_readiness_result(
+        database,
+        deployment,
+        expected_status="restarting",
+        resource=resource,
+        allocated_port=result.proxy_target.port,
+        proxy_target=result.proxy_target,
+        health_path=health_path,
+    )
 
 
 def _operate_deployment(
@@ -784,7 +1421,7 @@ def _operate_deployment(
     deployment_id: ObjectId | str,
     *,
     operation: Literal["stop", "restart"],
-    timeout_seconds: int = docker_runtime.DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    timeout_seconds: int = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
 ) -> dict:
     """Run one safe lifecycle operation on a project-owned deployment."""
     deployment = get_deployment(database, project_id, deployment_id)
@@ -806,11 +1443,16 @@ def _operate_deployment(
         )
 
     attempt_id = deployment.get("attempt_id")
-    container_id = deployment.get("container_id")
-    if not isinstance(attempt_id, str) or not attempt_id or not isinstance(container_id, str) or not container_id:
+    resource = _resource_identity(deployment)
+    if (
+        not isinstance(attempt_id, str)
+        or not attempt_id
+        or resource is None
+        or not resource.is_valid()
+    ):
         raise DeploymentConflictError(
             "deployment_identity_unavailable",
-            "The deployment does not have a persisted container identity.",
+            "The deployment does not have a valid persisted container identity.",
         )
 
     transitional_status = "stopping" if operation == "stop" else "restarting"
@@ -820,8 +1462,7 @@ def _operate_deployment(
     try:
         _update_status(
             database.deployments,
-            deployment_id=deployment_id_value,
-            attempt_id=attempt_id,
+            identity_document=deployment,
             expected_status=original_status,
             target_status=transitional_status,
             now=now,
@@ -835,49 +1476,56 @@ def _operate_deployment(
         raise
 
     try:
-        runtime_operation = (
-            docker_runtime.stop_container if operation == "stop" else docker_runtime.restart_container
-        )
-        result = runtime_operation(
-            container_id=container_id,
-            project_id=project_id_value,
-            deployment_id=deployment_id_value,
-            timeout_seconds=timeout_seconds,
-        )
+        provider = _provider_for_deployment(deployment)
+        if operation == "stop":
+            result = provider.stop(
+                resource, project_id_value, deployment_id_value, timeout_seconds
+            )
+        else:
+            result = provider.restart(
+                resource, project_id_value, deployment_id_value, timeout_seconds
+            )
     except Exception:
-        result = docker_runtime.RuntimeResult(
-            operation=operation,
+        result = DeploymentInspection(
             outcome="indeterminate",
-            container_id=container_id,
-            container_name=deployment.get("container_name"),
-            error=docker_runtime.RuntimeError(
+            resource=resource,
+            error=ProviderError(
                 "docker_outcome_indeterminate",
-                f"The Docker {operation} outcome could not be confirmed.",
+                f"The deployment provider {operation} outcome could not be confirmed.",
             ),
+        )
+
+    if operation == "restart":
+        return _complete_restart(
+            database,
+            deployment,
+            result,
+            timeout_seconds=timeout_seconds,
         )
 
     succeeded = (
         result.outcome == "succeeded"
-        and result.owned is True
-        and result.state == ("exited" if operation == "stop" else "running")
+        and result.identity_verified is True
+        and result.resource == resource
+        and (
+            result.state in {"exited", "stopped"}
+            if operation == "stop"
+            else result.state == "running"
+        )
         and (
             operation == "stop"
-            or (
-                isinstance(result.allocated_port, int)
-                and not isinstance(result.allocated_port, bool)
-                and 1 <= result.allocated_port <= 65535
-            )
+            or (result.proxy_target is not None and result.proxy_target.is_valid())
         )
     )
-    outcome_known_failed = result.outcome == "failed" and result.owned is not False
+    outcome_known_failed = result.outcome == "failed" and result.identity_verified is not False
     if succeeded:
         target_status = "stopped" if operation == "stop" else "running"
         extra_fields = (
             {"stopped_at": _now()}
             if operation == "stop"
             else {
-                "allocated_port": result.allocated_port,
-                "deployment_url": f"http://127.0.0.1:{result.allocated_port}",
+                "allocated_port": result.proxy_target.port,
+                "deployment_url": f"{result.proxy_target.scheme}://{result.proxy_target.host}:{result.proxy_target.port}",
                 "started_at": _now(),
             }
         )
@@ -912,8 +1560,7 @@ def _operate_deployment(
     try:
         return _update_status(
             database.deployments,
-            deployment_id=deployment_id_value,
-            attempt_id=attempt_id,
+            identity_document=deployment,
             expected_status=transitional_status,
             target_status=target_status,
             extra_fields=extra_fields,
@@ -923,10 +1570,9 @@ def _operate_deployment(
     except DeploymentStoreError:
         _emergency_mark_unknown(
             database.deployments,
-            deployment_id=deployment_id_value,
-            attempt_id=attempt_id,
+            identity_document=deployment,
+            expected_resources=(resource,),
             expected_statuses=(transitional_status,),
-            container_id=container_id,
             code="mongodb_persistence_failed",
             message=f"Failed to persist deployment state after Docker {operation}.",
         )
@@ -938,7 +1584,7 @@ def stop_deployment(
     project_id: ObjectId | str,
     deployment_id: ObjectId | str,
     *,
-    timeout_seconds: int = docker_runtime.DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    timeout_seconds: int = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
 ) -> dict:
     """Stop a running deployment without removing its container."""
     return _operate_deployment(
@@ -955,7 +1601,7 @@ def restart_deployment(
     project_id: ObjectId | str,
     deployment_id: ObjectId | str,
     *,
-    timeout_seconds: int = docker_runtime.DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    timeout_seconds: int = DEFAULT_PROVIDER_TIMEOUT_SECONDS,
 ) -> dict:
     """Restart a running or stopped deployment without recreating its container."""
     return _operate_deployment(

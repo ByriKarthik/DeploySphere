@@ -1,0 +1,19 @@
+[Unit]
+Description=Block Kubernetes Pod forwarding to EC2 instance metadata
+After=local-fs.target
+Before=k3s.service
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+EnvironmentFile=/etc/default/deploysphere-pod-imds-firewall
+ExecStart=/usr/local/sbin/deploysphere-pod-imds-firewall.py apply
+RemainAfterExit=yes
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

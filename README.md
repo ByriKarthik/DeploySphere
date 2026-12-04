@@ -17,7 +17,7 @@ local host.
 5. Deploy the image to the local Docker Engine.
 6. Review deployment history and stop or restart a deployment.
 
-## Implemented features
+## Existing features
 
 - Register and list GitHub projects; track clone status and cloned commit.
 - Clone public GitHub HTTPS repositories into project-specific local workspaces.
@@ -28,6 +28,36 @@ local host.
 - Report API/MongoDB health and expose a read-only startup snapshot of
   deployment/container state. This snapshot is historical, not continuous
   monitoring.
+- Expose a MongoDB project text-search API and deployment status aggregation.
+- Provide read-only query-plan diagnostics for deployment history.
+
+## Features added in Batch 1
+
+- Search registered projects from the project list. Search is ranked by the
+  existing MongoDB text index across project name, repository URL, and branch;
+  results retain the loaded project state so clone, detection, build, and
+  deployment actions continue to use their existing data.
+- View build totals, succeeded/failed counts, success percentage, average
+  duration, failure counts by structured error code, and recent build or
+  deployment failures with project association.
+- Filter build and failure analytics to the last 7, 30, or 90 days and,
+  optionally, one project. The API accepts `days` from 1 to 365 and a recent
+  failure limit from 1 to 50 at `GET /api/analytics/builds`.
+
+MongoDB text search uses the existing weighted `projects` text index and
+`$text`/`textScore`; Batch 1 does not create another index. Build summaries use
+aggregation to filter by the selected time range, group statuses, calculate
+durations, and group known failed builds by error code. Success percentage is
+calculated only from succeeded and failed builds. Queued, building,
+cancelled, and unknown outcomes are not counted as failures. Missing numeric
+durations are ignored, and failed records with no usable error code are shown
+as `unspecified`.
+
+The existing deployment status summary remains all-time and grouped by status.
+Per-project build analytics can use the existing `(project_id, created_at)`
+index. Global analytics are date-bounded, but the current schema has no
+`created_at`-leading index for a global time-range scan; no index or schema
+change was made for this feature.
 
 ## Supported applications and build path
 
@@ -138,6 +168,22 @@ Deployments publish application ports on `127.0.0.1` using a dynamically
 allocated host port. The backend accepts only local Docker endpoints; remote
 SSH/TCP Docker endpoints are not supported.
 
+New deployments perform a bounded HTTP readiness check against the selected
+container port through its allocated loopback port. `health_path` is a local
+path (default `/`); only a 2xx response marks the deployment `running`. A
+readiness failure leaves the deployment in `unknown` with an active reservation
+because DeploySphere does not stop the container automatically. An operator can
+reconcile that state from the dashboard. Reconciliation verifies the stored
+container identity and ownership labels, then releases the reservation only if
+Docker confirms the owned container is stopped or the exact stored container
+ID is missing. If Docker is unavailable, identity verification fails, or the
+container is still running, the reservation remains active. The lifecycle
+readiness and reconciliation tests use mocked runtime operations and in-memory
+database fakes; they do not verify live Docker or MongoDB behavior.
+Project-scoped idempotency keys replay only when the image build, container
+port, and validated health path match the original request; a changed parameter
+returns HTTP 409 without creating another container.
+
 The backend process lock is per OS user. On Windows it uses
 `%LOCALAPPDATA%\DeploySphere\backend.lock` and requires `LOCALAPPDATA` to be an
 absolute path. On Linux/Unix it uses
@@ -180,24 +226,50 @@ The dashboard displays recovered records separately from active projects.
 Historical deployment records are informational and do not represent
 currently running containers.
 
+The recovery dashboard requests project pages rather than loading the
+unbounded legacy response. It appends additional project pages without
+duplicates and loads build/deployment history only when a project is expanded.
+Expanded history is cached in the page state. Build and deployment pages keep
+independent cursors and can be loaded independently.
+
+### Bounded recovery APIs
+
+The original `GET /api/recovered/projects` endpoint remains unchanged and
+returns the complete nested history. It is unbounded; clients with large
+recovery datasets should use the paginated endpoints:
+
+- `GET /api/recovered/projects/page` returns a project page (default 20,
+  maximum 50) with workspace and detection metadata. Its response includes
+  `has_more` and an opaque `next_cursor`, but no total-database count.
+- `GET /api/recovered/projects/{project_id}/history` returns independent
+  build and deployment pages (default 10 each, maximum 50 each), with
+  separate cursors and `has_more` values.
+
+Paginated endpoints order records by `created_at` descending and `_id`
+descending. Records without a BSON date in `created_at` are excluded from
+these pages because they cannot be positioned reliably in that cursor order.
+The legacy endpoint retains its existing behavior, including its handling of
+records without a valid date.
+
+Project cursors are scoped to the project-list endpoint. Build and deployment
+cursors are separately scoped to their history type and project, and malformed
+or mismatched cursors return HTTP 400. The paginated APIs require BSON
+ObjectId document identifiers; an unsupported identifier is reported as a
+controlled data-integrity error instead of being skipped. Invalid optional
+metadata is returned as `null` or a safe fallback. Association lookup uses the
+declared unique indexes for one workspace per project and one detection per
+project/workspace pair. If restored data nevertheless contains duplicate
+associations, the record with the greatest ObjectId is selected consistently.
+
 ### Recovery verification
 
-The restored historical dataset was verified to contain:
+The historical dataset was verified at recovery time to contain:
 
 | Collection | Recovered records |
 | --- | ---: |
 | Projects | 1 |
 | Image builds | 18 |
 | Deployments | 3 |
-
-The active database was independently checked and retained its existing
-counts:
-
-| Collection | Active records |
-| --- | ---: |
-| Projects | 3 |
-| Image builds | 0 |
-| Deployments | 0 |
 
 The recovery API returned HTTP 405 for POST, PUT, PATCH, and DELETE
 requests during verification.
@@ -213,6 +285,12 @@ account and database-level permissions remain future hardening work.
 
 The recovery database must not be initialized or modified by the normal
 active-database initialization workflow.
+
+The pagination sort includes `_id` as a stable tie-breaker. The current
+projects indexes do not include `created_at`, and the project/workspace
+history indexes do not include `_id` as a tie-breaker. No index changes were
+made for recovery pagination; query plans should be reviewed before using this
+read path with a large recovery database.
 
 ## Limitations
 
@@ -256,6 +334,10 @@ From the repository root, install the development dependencies and run pytest:
 
 Some tests may skip symlink-specific cases when the operating system does not
 permit creating symlinks.
+
+The project-search API and Batch 1 analytics endpoint also have
+MongoDB-independent API tests that use fake collections; they do not create or
+drop databases.
 
 ## Repository structure
 

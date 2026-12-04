@@ -1,0 +1,1776 @@
+PS C:\Users\byrik\OneDrive\Desktop\DeploySphere> Select-String `
+>>     -Path .\backend\services\deployment_coordinator.py `
+>>     -Pattern "start_container|create_container|unknown|outcome|state|allocated_port" `
+>>     -Context 6,12
+
+
+backend\services\deployment_coordinator.py:28:READINESS_RETRY_DELAY_SECONDS
+= 1
+  backend\services\deployment_coordinator.py:29:CHECKING_READY_RECOVERY_SECON
+DS = 60
+  backend\services\deployment_coordinator.py:30:HEALTH_PATH_PATTERN =
+re.compile(r"^/(?!/)[^\\\s\r\n\x00-\x1f\x7f#]{0,254}$")
+  backend\services\deployment_coordinator.py:31:
+  backend\services\deployment_coordinator.py:32:
+  backend\services\deployment_coordinator.py:33:class
+DeploymentRequestError(Exception):
+> backend\services\deployment_coordinator.py:34:    """A safe validation or
+state error suitable for an HTTP response."""
+  backend\services\deployment_coordinator.py:35:
+  backend\services\deployment_coordinator.py:36:    def __init__(self, code:
+str, message: str, status_code: int):
+  backend\services\deployment_coordinator.py:37:
+super().__init__(message)
+  backend\services\deployment_coordinator.py:38:        self.code = code
+  backend\services\deployment_coordinator.py:39:        self.message =
+message
+  backend\services\deployment_coordinator.py:40:        self.status_code =
+status_code
+  backend\services\deployment_coordinator.py:41:
+  backend\services\deployment_coordinator.py:42:
+  backend\services\deployment_coordinator.py:43:class
+DeploymentConflictError(Exception):
+  backend\services\deployment_coordinator.py:44:    """Another deployment
+owns the project reservation or an idempotency key conflict occurred."""
+  backend\services\deployment_coordinator.py:45:
+  backend\services\deployment_coordinator.py:46:    def __init__(self, code:
+str, message: str, status_code: int = 409):
+  backend\services\deployment_coordinator.py:103:            "health_path
+must be a well-formed local URL path.",
+  backend\services\deployment_coordinator.py:104:            422,
+  backend\services\deployment_coordinator.py:105:        )
+  backend\services\deployment_coordinator.py:106:    return path
+  backend\services\deployment_coordinator.py:107:
+  backend\services\deployment_coordinator.py:108:
+> backend\services\deployment_coordinator.py:109:def
+_readiness_request(allocated_port: int, health_path: str) -> bool:
+  backend\services\deployment_coordinator.py:110:    """Make one bounded
+HTTP request to the local, dynamically allocated port."""
+  backend\services\deployment_coordinator.py:111:    connection =
+HTTPConnection(
+> backend\services\deployment_coordinator.py:112:        "127.0.0.1",
+allocated_port, timeout=READINESS_REQUEST_TIMEOUT_SECONDS
+  backend\services\deployment_coordinator.py:113:    )
+  backend\services\deployment_coordinator.py:114:    try:
+  backend\services\deployment_coordinator.py:115:
+connection.request("GET", health_path, headers={"Connection": "close"})
+  backend\services\deployment_coordinator.py:116:        response =
+connection.getresponse()
+  backend\services\deployment_coordinator.py:117:        return 200 <=
+response.status < 300
+  backend\services\deployment_coordinator.py:118:    finally:
+  backend\services\deployment_coordinator.py:119:        connection.close()
+  backend\services\deployment_coordinator.py:120:
+  backend\services\deployment_coordinator.py:121:
+> backend\services\deployment_coordinator.py:122:def
+_check_readiness(allocated_port: int, health_path: str) -> bool:
+  backend\services\deployment_coordinator.py:123:    """Poll a fixed number
+of times without following redirects or reading bodies."""
+  backend\services\deployment_coordinator.py:124:    for attempt in
+range(READINESS_ATTEMPTS):
+  backend\services\deployment_coordinator.py:125:        try:
+> backend\services\deployment_coordinator.py:126:            if
+_readiness_request(allocated_port, health_path):
+  backend\services\deployment_coordinator.py:127:                return True
+  backend\services\deployment_coordinator.py:128:        except Exception:
+  backend\services\deployment_coordinator.py:129:            # Startup races
+and transient HTTP errors are retried within a fixed bound.
+  backend\services\deployment_coordinator.py:130:            pass
+  backend\services\deployment_coordinator.py:131:        if attempt + 1 <
+READINESS_ATTEMPTS:
+  backend\services\deployment_coordinator.py:132:
+time.sleep(READINESS_RETRY_DELAY_SECONDS)
+  backend\services\deployment_coordinator.py:133:    return False
+  backend\services\deployment_coordinator.py:134:
+  backend\services\deployment_coordinator.py:135:
+> backend\services\deployment_coordinator.py:136:def
+_valid_allocated_port(port: object) -> bool:
+  backend\services\deployment_coordinator.py:137:    """Return whether
+Docker supplied a valid integer host port."""
+  backend\services\deployment_coordinator.py:138:    return (
+  backend\services\deployment_coordinator.py:139:        isinstance(port,
+int)
+  backend\services\deployment_coordinator.py:140:        and not
+isinstance(port, bool)
+  backend\services\deployment_coordinator.py:141:        and 1 <= port <=
+65535
+  backend\services\deployment_coordinator.py:142:    )
+  backend\services\deployment_coordinator.py:143:
+  backend\services\deployment_coordinator.py:144:
+  backend\services\deployment_coordinator.py:145:def
+_verified_runtime_identity(
+  backend\services\deployment_coordinator.py:146:    result:
+docker_runtime.RuntimeResult,
+  backend\services\deployment_coordinator.py:147:    project_id: ObjectId,
+  backend\services\deployment_coordinator.py:148:    deployment_id: ObjectId,
+  backend\services\deployment_coordinator.py:149:    container_id: str,
+  backend\services\deployment_coordinator.py:150:) -> bool:
+  backend\services\deployment_coordinator.py:151:    """Require the exact
+stored container and its verified DeploySphere labels."""
+  backend\services\deployment_coordinator.py:152:    return (
+> backend\services\deployment_coordinator.py:153:        result.outcome ==
+"succeeded"
+  backend\services\deployment_coordinator.py:154:        and
+result.container_id == container_id
+  backend\services\deployment_coordinator.py:155:        and
+result.container_name == f"deploysphere-{deployment_id}"
+  backend\services\deployment_coordinator.py:156:        and result.owned is
+True
+  backend\services\deployment_coordinator.py:157:    )
+  backend\services\deployment_coordinator.py:158:
+  backend\services\deployment_coordinator.py:159:
+  backend\services\deployment_coordinator.py:160:def
+_inspect_stored_container(
+  backend\services\deployment_coordinator.py:161:    container_id: str,
+  backend\services\deployment_coordinator.py:162:    project_id: ObjectId,
+  backend\services\deployment_coordinator.py:163:    deployment_id: ObjectId,
+  backend\services\deployment_coordinator.py:164:    timeout_seconds: int,
+  backend\services\deployment_coordinator.py:165:) ->
+docker_runtime.RuntimeResult:
+  backend\services\deployment_coordinator.py:171:            deployment_id,
+  backend\services\deployment_coordinator.py:172:
+timeout_seconds=timeout_seconds,
+  backend\services\deployment_coordinator.py:173:        )
+  backend\services\deployment_coordinator.py:174:    except Exception:
+  backend\services\deployment_coordinator.py:175:        return
+docker_runtime.RuntimeResult(
+  backend\services\deployment_coordinator.py:176:
+operation="inspect",
+> backend\services\deployment_coordinator.py:177:
+outcome="indeterminate",
+  backend\services\deployment_coordinator.py:178:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:179:
+container_name=f"deploysphere-{deployment_id}",
+  backend\services\deployment_coordinator.py:180:
+error=docker_runtime.RuntimeError(
+  backend\services\deployment_coordinator.py:181:
+"inspection_inconclusive",
+> backend\services\deployment_coordinator.py:182:                "Docker
+could not confirm the stored container state.",
+  backend\services\deployment_coordinator.py:183:            ),
+  backend\services\deployment_coordinator.py:184:        )
+  backend\services\deployment_coordinator.py:185:
+  backend\services\deployment_coordinator.py:186:
+  backend\services\deployment_coordinator.py:187:def _save_readiness_result(
+  backend\services\deployment_coordinator.py:188:    database: Database,
+  backend\services\deployment_coordinator.py:189:    deployment: dict,
+  backend\services\deployment_coordinator.py:190:    *,
+  backend\services\deployment_coordinator.py:191:    expected_status: str,
+  backend\services\deployment_coordinator.py:192:    container_id: str,
+> backend\services\deployment_coordinator.py:193:    allocated_port: int,
+  backend\services\deployment_coordinator.py:194:    health_path: str,
+  backend\services\deployment_coordinator.py:195:) -> dict:
+> backend\services\deployment_coordinator.py:196:    """Persist
+checking_ready, run bounded HTTP polling, and CAS the final state."""
+  backend\services\deployment_coordinator.py:197:    deployment_id =
+deployment["_id"]
+  backend\services\deployment_coordinator.py:198:    project_id =
+deployment["project_id"]
+  backend\services\deployment_coordinator.py:199:    attempt_id =
+deployment["attempt_id"]
+  backend\services\deployment_coordinator.py:200:    container_name =
+f"deploysphere-{deployment_id}"
+  backend\services\deployment_coordinator.py:201:    now = _now()
+  backend\services\deployment_coordinator.py:202:    try:
+  backend\services\deployment_coordinator.py:203:        checking =
+database.deployments.find_one_and_update(
+  backend\services\deployment_coordinator.py:204:            {
+  backend\services\deployment_coordinator.py:205:                "_id":
+deployment_id,
+  backend\services\deployment_coordinator.py:206:
+"project_id": project_id,
+  backend\services\deployment_coordinator.py:207:
+"attempt_id": attempt_id,
+  backend\services\deployment_coordinator.py:208:
+"container_id": container_id,
+  backend\services\deployment_coordinator.py:209:
+"container_name": container_name,
+  backend\services\deployment_coordinator.py:210:                "status":
+expected_status,
+  backend\services\deployment_coordinator.py:211:            },
+  backend\services\deployment_coordinator.py:212:            {"$set": {
+  backend\services\deployment_coordinator.py:213:                "status":
+"checking_ready",
+> backend\services\deployment_coordinator.py:214:
+"allocated_port": allocated_port,
+> backend\services\deployment_coordinator.py:215:
+"deployment_url": f"http://127.0.0.1:{allocated_port}",
+  backend\services\deployment_coordinator.py:216:
+"health_path": health_path,
+  backend\services\deployment_coordinator.py:217:
+"health_status": "pending",
+  backend\services\deployment_coordinator.py:218:
+"updated_at": now,
+  backend\services\deployment_coordinator.py:219:            }},
+  backend\services\deployment_coordinator.py:220:
+return_document=ReturnDocument.AFTER,
+  backend\services\deployment_coordinator.py:221:        )
+  backend\services\deployment_coordinator.py:222:    except PyMongoError as
+error:
+> backend\services\deployment_coordinator.py:223:
+_emergency_mark_unknown(
+  backend\services\deployment_coordinator.py:224:
+database.deployments,
+  backend\services\deployment_coordinator.py:225:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:226:
+project_id=project_id,
+  backend\services\deployment_coordinator.py:227:
+container_name=container_name,
+  backend\services\deployment_coordinator.py:228:
+expected_container_ids=(container_id,),
+  backend\services\deployment_coordinator.py:229:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:230:
+expected_statuses=(expected_status, "checking_ready"),
+  backend\services\deployment_coordinator.py:231:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:232:
+code="mongodb_persistence_failed",
+> backend\services\deployment_coordinator.py:233:            message="Failed
+to persist readiness-check state after container start.",
+  backend\services\deployment_coordinator.py:234:        )
+> backend\services\deployment_coordinator.py:235:        raise
+DeploymentStoreError("MongoDB could not persist readiness-check state.")
+from error
+  backend\services\deployment_coordinator.py:236:    if checking is None:
+  backend\services\deployment_coordinator.py:237:        raise
+DeploymentConflictError(
+  backend\services\deployment_coordinator.py:238:
+"deployment_superseded",
+  backend\services\deployment_coordinator.py:239:            "The deployment
+changed before readiness could be checked.",
+  backend\services\deployment_coordinator.py:240:        )
+  backend\services\deployment_coordinator.py:241:
+  backend\services\deployment_coordinator.py:242:    try:
+> backend\services\deployment_coordinator.py:243:        ready =
+_check_readiness(allocated_port, health_path)
+  backend\services\deployment_coordinator.py:244:    except Exception:
+  backend\services\deployment_coordinator.py:245:        ready = False
+  backend\services\deployment_coordinator.py:246:
+  backend\services\deployment_coordinator.py:247:    checked_at = _now()
+  backend\services\deployment_coordinator.py:248:    if ready:
+  backend\services\deployment_coordinator.py:249:        fields = {
+  backend\services\deployment_coordinator.py:250:            "status":
+"running",
+  backend\services\deployment_coordinator.py:251:
+"health_status": "ready",
+  backend\services\deployment_coordinator.py:252:
+"health_checked_at": checked_at,
+  backend\services\deployment_coordinator.py:253:            "started_at":
+checked_at,
+  backend\services\deployment_coordinator.py:254:            "updated_at":
+checked_at,
+  backend\services\deployment_coordinator.py:255:        }
+  backend\services\deployment_coordinator.py:256:        update = {"$set":
+fields, "$unset": {"error": ""}}
+  backend\services\deployment_coordinator.py:257:    else:
+  backend\services\deployment_coordinator.py:258:        fields = {
+> backend\services\deployment_coordinator.py:259:            "status":
+"unknown",
+  backend\services\deployment_coordinator.py:260:
+"health_status": "failed",
+  backend\services\deployment_coordinator.py:261:
+"health_checked_at": checked_at,
+  backend\services\deployment_coordinator.py:262:            "updated_at":
+checked_at,
+  backend\services\deployment_coordinator.py:263:            "error": {
+  backend\services\deployment_coordinator.py:264:                "code":
+"readiness_check_failed",
+  backend\services\deployment_coordinator.py:265:                "message":
+"The container is running, but its application did not pass the readiness
+check. The deployment remains reserved until it is reconciled.",
+  backend\services\deployment_coordinator.py:266:
+"occurred_at": checked_at,
+  backend\services\deployment_coordinator.py:267:            },
+  backend\services\deployment_coordinator.py:268:        }
+  backend\services\deployment_coordinator.py:269:        update = {"$set":
+fields}
+  backend\services\deployment_coordinator.py:270:
+  backend\services\deployment_coordinator.py:271:    try:
+  backend\services\deployment_coordinator.py:279:                "status":
+"checking_ready",
+  backend\services\deployment_coordinator.py:280:            },
+  backend\services\deployment_coordinator.py:281:            update,
+  backend\services\deployment_coordinator.py:282:
+return_document=ReturnDocument.AFTER,
+  backend\services\deployment_coordinator.py:283:        )
+  backend\services\deployment_coordinator.py:284:    except PyMongoError as
+error:
+> backend\services\deployment_coordinator.py:285:
+_emergency_mark_unknown(
+  backend\services\deployment_coordinator.py:286:
+database.deployments,
+  backend\services\deployment_coordinator.py:287:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:288:
+project_id=project_id,
+  backend\services\deployment_coordinator.py:289:
+container_name=container_name,
+  backend\services\deployment_coordinator.py:290:
+expected_container_ids=(container_id,),
+  backend\services\deployment_coordinator.py:291:
+attempt_id=attempt_id,
+> backend\services\deployment_coordinator.py:292:
+expected_statuses=("checking_ready", "unknown"),
+  backend\services\deployment_coordinator.py:293:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:294:
+code="mongodb_persistence_failed",
+> backend\services\deployment_coordinator.py:295:            message="The
+readiness result could not be saved; deployment state remains reserved.",
+  backend\services\deployment_coordinator.py:296:        )
+  backend\services\deployment_coordinator.py:297:        raise
+DeploymentStoreError("MongoDB could not persist the readiness result.") from
+error
+  backend\services\deployment_coordinator.py:298:    if completed is None:
+  backend\services\deployment_coordinator.py:299:        raise
+DeploymentConflictError(
+  backend\services\deployment_coordinator.py:300:
+"deployment_superseded",
+  backend\services\deployment_coordinator.py:301:            "The deployment
+changed while readiness was being checked.",
+  backend\services\deployment_coordinator.py:302:        )
+  backend\services\deployment_coordinator.py:303:    return completed
+  backend\services\deployment_coordinator.py:304:
+  backend\services\deployment_coordinator.py:305:
+  backend\services\deployment_coordinator.py:306:def
+_validate_idempotency_key(key: object) -> str:
+  backend\services\deployment_coordinator.py:307:    if not isinstance(key,
+str) or not (1 <= len(key) <= 128):
+  backend\services\deployment_coordinator.py:345:        "code": code,
+  backend\services\deployment_coordinator.py:346:        "message": message,
+  backend\services\deployment_coordinator.py:347:        "occurred_at":
+occurred_at,
+  backend\services\deployment_coordinator.py:348:    }
+  backend\services\deployment_coordinator.py:349:
+  backend\services\deployment_coordinator.py:350:
+> backend\services\deployment_coordinator.py:351:def _emergency_mark_unknown(
+  backend\services\deployment_coordinator.py:352:    collection,
+  backend\services\deployment_coordinator.py:353:    *,
+  backend\services\deployment_coordinator.py:354:    deployment_id: ObjectId,
+  backend\services\deployment_coordinator.py:355:    project_id: ObjectId,
+  backend\services\deployment_coordinator.py:356:    container_name: str,
+  backend\services\deployment_coordinator.py:357:    expected_container_ids:
+tuple[str | None, ...],
+  backend\services\deployment_coordinator.py:358:    attempt_id: str,
+  backend\services\deployment_coordinator.py:359:    expected_statuses:
+tuple[str, ...],
+  backend\services\deployment_coordinator.py:360:    container_id: str |
+None,
+  backend\services\deployment_coordinator.py:361:    code: str,
+  backend\services\deployment_coordinator.py:362:    message: str,
+  backend\services\deployment_coordinator.py:363:) -> None:
+  backend\services\deployment_coordinator.py:364:    """Best-effort update
+to record uncertainty without masking primary exceptions."""
+  backend\services\deployment_coordinator.py:365:    try:
+  backend\services\deployment_coordinator.py:366:        now = _now()
+  backend\services\deployment_coordinator.py:367:        fields: dict = {
+> backend\services\deployment_coordinator.py:368:            "status":
+"unknown",
+  backend\services\deployment_coordinator.py:369:            "error": {
+  backend\services\deployment_coordinator.py:370:                "code":
+code,
+  backend\services\deployment_coordinator.py:371:                "message":
+message[:500],
+  backend\services\deployment_coordinator.py:372:
+"occurred_at": now,
+  backend\services\deployment_coordinator.py:373:            },
+  backend\services\deployment_coordinator.py:374:            "updated_at":
+now,
+  backend\services\deployment_coordinator.py:375:        }
+  backend\services\deployment_coordinator.py:376:        if container_id:
+  backend\services\deployment_coordinator.py:377:
+fields["container_id"] = container_id
+  backend\services\deployment_coordinator.py:378:        identity_filter = {
+  backend\services\deployment_coordinator.py:379:            "_id":
+deployment_id,
+  backend\services\deployment_coordinator.py:380:            "project_id":
+project_id,
+  backend\services\deployment_coordinator.py:390:        ]
+  backend\services\deployment_coordinator.py:391:
+collection.update_one(
+  backend\services\deployment_coordinator.py:392:            identity_filter,
+  backend\services\deployment_coordinator.py:393:            {"$set":
+fields},
+  backend\services\deployment_coordinator.py:394:        )
+  backend\services\deployment_coordinator.py:395:    except Exception:
+> backend\services\deployment_coordinator.py:396:        # If the emergency
+write fails, leave existing active state intact
+  backend\services\deployment_coordinator.py:397:        pass
+  backend\services\deployment_coordinator.py:398:
+  backend\services\deployment_coordinator.py:399:
+  backend\services\deployment_coordinator.py:400:def _update_status(
+  backend\services\deployment_coordinator.py:401:    collection,
+  backend\services\deployment_coordinator.py:402:    *,
+  backend\services\deployment_coordinator.py:403:    deployment_id: ObjectId,
+  backend\services\deployment_coordinator.py:404:    project_id: ObjectId,
+  backend\services\deployment_coordinator.py:405:    container_id: str |
+None,
+  backend\services\deployment_coordinator.py:406:    container_name: str,
+  backend\services\deployment_coordinator.py:407:    attempt_id: str,
+  backend\services\deployment_coordinator.py:408:    expected_status: str,
+  backend\services\deployment_coordinator.py:644:                "status":
+"queued",
+  backend\services\deployment_coordinator.py:645:            },
+  backend\services\deployment_coordinator.py:646:            {"$set":
+{"status": "creating", "updated_at": now}},
+  backend\services\deployment_coordinator.py:647:
+return_document=ReturnDocument.AFTER,
+  backend\services\deployment_coordinator.py:648:        )
+  backend\services\deployment_coordinator.py:649:    except PyMongoError as
+error:
+> backend\services\deployment_coordinator.py:650:        raise
+DeploymentStoreError("MongoDB could not transition deployment to creating
+state.") from error
+  backend\services\deployment_coordinator.py:651:
+  backend\services\deployment_coordinator.py:652:    if creating_doc is None:
+  backend\services\deployment_coordinator.py:653:        raise
+DeploymentConflictError(
+  backend\services\deployment_coordinator.py:654:
+"deployment_superseded",
+  backend\services\deployment_coordinator.py:655:            "The queued
+deployment attempt was superseded.",
+  backend\services\deployment_coordinator.py:656:            409,
+  backend\services\deployment_coordinator.py:657:        )
+  backend\services\deployment_coordinator.py:658:
+  backend\services\deployment_coordinator.py:659:    # Stage B: Create
+container
+  backend\services\deployment_coordinator.py:660:    try:
+> backend\services\deployment_coordinator.py:661:        create_result =
+docker_runtime.create_container(
+  backend\services\deployment_coordinator.py:662:
+image_tag=image_tag,
+  backend\services\deployment_coordinator.py:663:            project_id=p_id,
+  backend\services\deployment_coordinator.py:664:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:665:
+container_port=port,
+  backend\services\deployment_coordinator.py:666:
+timeout_seconds=timeout,
+  backend\services\deployment_coordinator.py:667:        )
+  backend\services\deployment_coordinator.py:668:    except Exception:
+  backend\services\deployment_coordinator.py:669:        create_result =
+docker_runtime.RuntimeResult(
+  backend\services\deployment_coordinator.py:670:
+operation="create",
+> backend\services\deployment_coordinator.py:671:
+outcome="indeterminate",
+  backend\services\deployment_coordinator.py:672:
+container_id=None,
+  backend\services\deployment_coordinator.py:673:
+container_name=reservation["container_name"],
+  backend\services\deployment_coordinator.py:674:
+container_port=port,
+  backend\services\deployment_coordinator.py:675:
+error=docker_runtime.RuntimeError(
+> backend\services\deployment_coordinator.py:676:
+"docker_outcome_indeterminate",
+> backend\services\deployment_coordinator.py:677:                "The Docker
+container creation ended unexpectedly; its daemon outcome is unknown.",
+  backend\services\deployment_coordinator.py:678:            ),
+  backend\services\deployment_coordinator.py:679:        )
+  backend\services\deployment_coordinator.py:680:
+> backend\services\deployment_coordinator.py:681:    if
+create_result.outcome == "failed":
+  backend\services\deployment_coordinator.py:682:        now = _now()
+  backend\services\deployment_coordinator.py:683:        error_info =
+_safe_error(
+  backend\services\deployment_coordinator.py:684:
+create_result.error,
+  backend\services\deployment_coordinator.py:685:
+default_code="docker_command_failed",
+  backend\services\deployment_coordinator.py:686:
+default_message="Docker could not create the container.",
+  backend\services\deployment_coordinator.py:687:            occurred_at=now,
+  backend\services\deployment_coordinator.py:688:        )
+  backend\services\deployment_coordinator.py:689:        return
+_update_status(
+  backend\services\deployment_coordinator.py:690:
+database.deployments,
+  backend\services\deployment_coordinator.py:691:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:692:            project_id=p_id,
+  backend\services\deployment_coordinator.py:693:
+container_id=None,
+  backend\services\deployment_coordinator.py:696:
+expected_status="creating",
+  backend\services\deployment_coordinator.py:697:
+target_status="failed",
+  backend\services\deployment_coordinator.py:698:
+extra_fields={"error": error_info},
+  backend\services\deployment_coordinator.py:699:            now=now,
+  backend\services\deployment_coordinator.py:700:        ), False
+  backend\services\deployment_coordinator.py:701:
+> backend\services\deployment_coordinator.py:702:    if
+create_result.outcome == "indeterminate":
+  backend\services\deployment_coordinator.py:703:        now = _now()
+  backend\services\deployment_coordinator.py:704:        error_info =
+_safe_error(
+  backend\services\deployment_coordinator.py:705:
+create_result.error,
+> backend\services\deployment_coordinator.py:706:
+default_code="docker_outcome_indeterminate",
+> backend\services\deployment_coordinator.py:707:
+default_message="The Docker container creation outcome is unknown.",
+  backend\services\deployment_coordinator.py:708:            occurred_at=now,
+  backend\services\deployment_coordinator.py:709:        )
+  backend\services\deployment_coordinator.py:710:        extra = {"error":
+error_info}
+  backend\services\deployment_coordinator.py:711:        if
+create_result.container_id:
+  backend\services\deployment_coordinator.py:712:
+extra["container_id"] = create_result.container_id
+  backend\services\deployment_coordinator.py:713:        return
+_update_status(
+  backend\services\deployment_coordinator.py:714:
+database.deployments,
+  backend\services\deployment_coordinator.py:715:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:716:            project_id=p_id,
+  backend\services\deployment_coordinator.py:717:
+container_id=None,
+  backend\services\deployment_coordinator.py:718:
+container_name=reservation["container_name"],
+  backend\services\deployment_coordinator.py:719:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:720:
+expected_status="creating",
+> backend\services\deployment_coordinator.py:721:
+target_status="unknown",
+  backend\services\deployment_coordinator.py:722:
+extra_fields=extra,
+  backend\services\deployment_coordinator.py:723:            now=now,
+  backend\services\deployment_coordinator.py:724:        ), False
+  backend\services\deployment_coordinator.py:725:
+  backend\services\deployment_coordinator.py:726:    # Stage C: Persist
+container identity before start (creating -> starting)
+  backend\services\deployment_coordinator.py:727:    container_id =
+create_result.container_id
+  backend\services\deployment_coordinator.py:728:    if not container_id:
+  backend\services\deployment_coordinator.py:729:        now = _now()
+  backend\services\deployment_coordinator.py:730:        error_info = {
+  backend\services\deployment_coordinator.py:731:            "code":
+"invalid_docker_response",
+  backend\services\deployment_coordinator.py:732:            "message":
+"Docker reported creation success but returned no container ID.",
+  backend\services\deployment_coordinator.py:733:            "occurred_at":
+now,
+  backend\services\deployment_coordinator.py:737:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:738:            project_id=p_id,
+  backend\services\deployment_coordinator.py:739:
+container_id=None,
+  backend\services\deployment_coordinator.py:740:
+container_name=reservation["container_name"],
+  backend\services\deployment_coordinator.py:741:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:742:
+expected_status="creating",
+> backend\services\deployment_coordinator.py:743:
+target_status="unknown",
+  backend\services\deployment_coordinator.py:744:
+extra_fields={"error": error_info},
+  backend\services\deployment_coordinator.py:745:            now=now,
+  backend\services\deployment_coordinator.py:746:        ), False
+  backend\services\deployment_coordinator.py:747:
+  backend\services\deployment_coordinator.py:748:    now = _now()
+  backend\services\deployment_coordinator.py:749:    try:
+  backend\services\deployment_coordinator.py:750:        starting_doc =
+database.deployments.find_one_and_update(
+  backend\services\deployment_coordinator.py:751:            {
+  backend\services\deployment_coordinator.py:752:                "_id":
+deployment_id,
+  backend\services\deployment_coordinator.py:753:
+"project_id": p_id,
+  backend\services\deployment_coordinator.py:754:
+"container_name": reservation["container_name"],
+  backend\services\deployment_coordinator.py:755:
+"container_id": {"$exists": False},
+  backend\services\deployment_coordinator.py:761:
+"container_id": container_id,
+  backend\services\deployment_coordinator.py:762:
+"updated_at": now,
+  backend\services\deployment_coordinator.py:763:            }},
+  backend\services\deployment_coordinator.py:764:
+return_document=ReturnDocument.AFTER,
+  backend\services\deployment_coordinator.py:765:        )
+  backend\services\deployment_coordinator.py:766:    except PyMongoError as
+error:
+> backend\services\deployment_coordinator.py:767:
+_emergency_mark_unknown(
+  backend\services\deployment_coordinator.py:768:
+database.deployments,
+  backend\services\deployment_coordinator.py:769:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:770:            project_id=p_id,
+  backend\services\deployment_coordinator.py:771:
+container_name=reservation["container_name"],
+  backend\services\deployment_coordinator.py:772:
+expected_container_ids=(None, container_id),
+  backend\services\deployment_coordinator.py:773:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:774:
+expected_statuses=("creating", "starting"),
+  backend\services\deployment_coordinator.py:775:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:776:
+code="mongodb_persistence_failed",
+  backend\services\deployment_coordinator.py:777:            message="Failed
+to persist container ID before starting.",
+  backend\services\deployment_coordinator.py:778:        )
+  backend\services\deployment_coordinator.py:779:        raise
+DeploymentStoreError("MongoDB could not persist container ID before start.")
+from error
+  backend\services\deployment_coordinator.py:784:            "The deployment
+attempt was superseded before start.",
+  backend\services\deployment_coordinator.py:785:            409,
+  backend\services\deployment_coordinator.py:786:        )
+  backend\services\deployment_coordinator.py:787:
+  backend\services\deployment_coordinator.py:788:    # Stage D: Start
+container
+  backend\services\deployment_coordinator.py:789:    try:
+> backend\services\deployment_coordinator.py:790:        start_result =
+docker_runtime.start_container(
+  backend\services\deployment_coordinator.py:791:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:792:            project_id=p_id,
+  backend\services\deployment_coordinator.py:793:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:794:
+timeout_seconds=timeout,
+  backend\services\deployment_coordinator.py:795:        )
+  backend\services\deployment_coordinator.py:796:    except Exception:
+  backend\services\deployment_coordinator.py:797:        start_result =
+docker_runtime.RuntimeResult(
+  backend\services\deployment_coordinator.py:798:
+operation="start",
+> backend\services\deployment_coordinator.py:799:
+outcome="indeterminate",
+  backend\services\deployment_coordinator.py:800:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:801:
+container_name=reservation["container_name"],
+  backend\services\deployment_coordinator.py:802:
+container_port=port,
+  backend\services\deployment_coordinator.py:803:
+error=docker_runtime.RuntimeError(
+> backend\services\deployment_coordinator.py:804:
+"docker_outcome_indeterminate",
+> backend\services\deployment_coordinator.py:805:                "The Docker
+start operation ended unexpectedly; its daemon outcome is unknown.",
+  backend\services\deployment_coordinator.py:806:            ),
+  backend\services\deployment_coordinator.py:807:        )
+  backend\services\deployment_coordinator.py:808:
+  backend\services\deployment_coordinator.py:809:    exact_running_result = (
+  backend\services\deployment_coordinator.py:810:
+_verified_runtime_identity(start_result, p_id, deployment_id, container_id)
+> backend\services\deployment_coordinator.py:811:        and
+start_result.state == "running"
+> backend\services\deployment_coordinator.py:812:        and
+_valid_allocated_port(start_result.allocated_port)
+  backend\services\deployment_coordinator.py:813:    )
+  backend\services\deployment_coordinator.py:814:    if not
+exact_running_result:
+  backend\services\deployment_coordinator.py:815:        # A
+nonzero/uncertain CLI result may still have been accepted by Docker.
+  backend\services\deployment_coordinator.py:816:        # Inspect the
+stored full ID before deciding whether the reservation can
+  backend\services\deployment_coordinator.py:817:        # be released or
+the application should be checked for readiness.
+  backend\services\deployment_coordinator.py:818:        inspected =
+_inspect_stored_container(container_id, p_id, deployment_id, timeout)
+  backend\services\deployment_coordinator.py:819:        exact_inspection =
+_verified_runtime_identity(
+  backend\services\deployment_coordinator.py:820:            inspected,
+p_id, deployment_id, container_id
+  backend\services\deployment_coordinator.py:821:        )
+> backend\services\deployment_coordinator.py:822:        if exact_inspection
+and inspected.state == "running" and
+_valid_allocated_port(inspected.allocated_port):
+  backend\services\deployment_coordinator.py:823:            start_result =
+inspected
+> backend\services\deployment_coordinator.py:824:        elif
+exact_inspection and inspected.state in {"created", "exited"}:
+  backend\services\deployment_coordinator.py:825:            now = _now()
+  backend\services\deployment_coordinator.py:826:            error_info =
+_safe_error(
+  backend\services\deployment_coordinator.py:827:
+start_result.error,
+  backend\services\deployment_coordinator.py:828:
+default_code="docker_command_failed",
+  backend\services\deployment_coordinator.py:829:
+default_message="Docker did not start the verified container.",
+  backend\services\deployment_coordinator.py:830:
+occurred_at=now,
+  backend\services\deployment_coordinator.py:831:            )
+  backend\services\deployment_coordinator.py:832:            return
+_update_status(
+  backend\services\deployment_coordinator.py:833:
+database.deployments,
+  backend\services\deployment_coordinator.py:834:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:835:
+project_id=p_id,
+  backend\services\deployment_coordinator.py:836:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:842:                now=now,
+  backend\services\deployment_coordinator.py:843:            ), False
+  backend\services\deployment_coordinator.py:844:        else:
+  backend\services\deployment_coordinator.py:845:            now = _now()
+  backend\services\deployment_coordinator.py:846:            error_info =
+_safe_error(
+  backend\services\deployment_coordinator.py:847:
+inspected.error or start_result.error,
+> backend\services\deployment_coordinator.py:848:
+default_code="docker_outcome_indeterminate",
+> backend\services\deployment_coordinator.py:849:
+default_message="Docker could not confirm the container start state.",
+  backend\services\deployment_coordinator.py:850:
+occurred_at=now,
+  backend\services\deployment_coordinator.py:851:            )
+  backend\services\deployment_coordinator.py:852:            return
+_update_status(
+  backend\services\deployment_coordinator.py:853:
+database.deployments,
+  backend\services\deployment_coordinator.py:854:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:855:
+project_id=p_id,
+  backend\services\deployment_coordinator.py:856:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:857:
+container_name=reservation["container_name"],
+  backend\services\deployment_coordinator.py:858:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:859:
+expected_status="starting",
+> backend\services\deployment_coordinator.py:860:
+target_status="unknown",
+> backend\services\deployment_coordinator.py:861:
+extra_fields={"error": error_info, "health_status": "unknown"},
+  backend\services\deployment_coordinator.py:862:                now=now,
+  backend\services\deployment_coordinator.py:863:            ), False
+  backend\services\deployment_coordinator.py:864:
+  backend\services\deployment_coordinator.py:865:    # Docker confirmed the
+exact owned container is running; only readiness can
+  backend\services\deployment_coordinator.py:866:    # now make the
+deployment running in MongoDB.
+> backend\services\deployment_coordinator.py:867:    if not
+_valid_allocated_port(start_result.allocated_port):
+  backend\services\deployment_coordinator.py:868:        now = _now()
+  backend\services\deployment_coordinator.py:869:        error_info = {
+  backend\services\deployment_coordinator.py:870:            "code":
+"port_binding_unavailable",
+  backend\services\deployment_coordinator.py:871:            "message": "The
+running container's loopback port could not be verified.",
+  backend\services\deployment_coordinator.py:872:            "occurred_at":
+now,
+  backend\services\deployment_coordinator.py:873:        }
+  backend\services\deployment_coordinator.py:874:        return
+_update_status(
+  backend\services\deployment_coordinator.py:875:
+database.deployments,
+  backend\services\deployment_coordinator.py:876:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:877:            project_id=p_id,
+  backend\services\deployment_coordinator.py:878:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:879:
+container_name=reservation["container_name"],
+  backend\services\deployment_coordinator.py:880:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:881:
+expected_status="starting",
+> backend\services\deployment_coordinator.py:882:
+target_status="unknown",
+> backend\services\deployment_coordinator.py:883:
+extra_fields={"error": error_info, "health_status": "unknown"},
+  backend\services\deployment_coordinator.py:884:            now=now,
+  backend\services\deployment_coordinator.py:885:        ), False
+  backend\services\deployment_coordinator.py:886:
+  backend\services\deployment_coordinator.py:887:    return
+_save_readiness_result(
+  backend\services\deployment_coordinator.py:888:        database,
+  backend\services\deployment_coordinator.py:889:        starting_doc,
+  backend\services\deployment_coordinator.py:890:
+expected_status="starting",
+  backend\services\deployment_coordinator.py:891:
+container_id=container_id,
+> backend\services\deployment_coordinator.py:892:
+allocated_port=start_result.allocated_port,
+  backend\services\deployment_coordinator.py:893:
+health_path=validated_health_path,
+  backend\services\deployment_coordinator.py:894:    ), False
+  backend\services\deployment_coordinator.py:895:
+  backend\services\deployment_coordinator.py:896:
+  backend\services\deployment_coordinator.py:897:def get_deployment(
+  backend\services\deployment_coordinator.py:898:    database: Database,
+  backend\services\deployment_coordinator.py:899:    project_id: ObjectId |
+str,
+  backend\services\deployment_coordinator.py:900:    deployment_id: ObjectId
+| str,
+  backend\services\deployment_coordinator.py:901:) -> dict | None:
+  backend\services\deployment_coordinator.py:902:    """Load a deployment
+only when it belongs to the requested project."""
+  backend\services\deployment_coordinator.py:903:    try:
+  backend\services\deployment_coordinator.py:904:        p_id =
+_normalize_object_id(project_id, "project_id")
+  backend\services\deployment_coordinator.py:980:            "status":
+{"$in": list(ACTIVE_DEPLOYMENT_STATUSES)},
+  backend\services\deployment_coordinator.py:981:        })
+  backend\services\deployment_coordinator.py:982:    except PyMongoError as
+error:
+  backend\services\deployment_coordinator.py:983:        raise
+DeploymentStoreError("MongoDB query failed.") from error
+  backend\services\deployment_coordinator.py:984:
+  backend\services\deployment_coordinator.py:985:
+> backend\services\deployment_coordinator.py:986:def
+reconcile_unknown_deployment(
+  backend\services\deployment_coordinator.py:987:    database: Database,
+  backend\services\deployment_coordinator.py:988:    project_id: ObjectId |
+str,
+  backend\services\deployment_coordinator.py:989:    deployment_id: ObjectId
+| str,
+  backend\services\deployment_coordinator.py:990:    *,
+  backend\services\deployment_coordinator.py:991:    timeout_seconds: int =
+docker_runtime.DEFAULT_COMMAND_TIMEOUT_SECONDS,
+  backend\services\deployment_coordinator.py:992:) -> dict:
+> backend\services\deployment_coordinator.py:993:    """Safely reconcile
+unknown or crash-stuck readiness records after inspection."""
+  backend\services\deployment_coordinator.py:994:    p_id =
+_normalize_object_id(project_id, "project_id")
+  backend\services\deployment_coordinator.py:995:    d_id =
+_normalize_object_id(deployment_id, "deployment_id")
+  backend\services\deployment_coordinator.py:996:    timeout =
+_validate_timeout(timeout_seconds)
+  backend\services\deployment_coordinator.py:997:    try:
+  backend\services\deployment_coordinator.py:998:        deployment =
+database.deployments.find_one({"_id": d_id, "project_id": p_id})
+  backend\services\deployment_coordinator.py:999:    except PyMongoError as
+error:
+  backend\services\deployment_coordinator.py:1000:        raise
+DeploymentStoreError("MongoDB could not load the deployment.") from error
+  backend\services\deployment_coordinator.py:1001:    if deployment is None:
+  backend\services\deployment_coordinator.py:1002:        raise
+DeploymentRequestError("deployment_not_found", "Deployment not found.", 404)
+  backend\services\deployment_coordinator.py:1003:    current_status =
+deployment.get("status")
+> backend\services\deployment_coordinator.py:1004:    if current_status not
+in {"unknown", "checking_ready"}:
+  backend\services\deployment_coordinator.py:1005:        raise
+DeploymentConflictError(
+  backend\services\deployment_coordinator.py:1006:
+"deployment_reconciliation_conflict",
+> backend\services\deployment_coordinator.py:1007:            "Only an
+unknown or interrupted readiness deployment can be reconciled.",
+  backend\services\deployment_coordinator.py:1008:        )
+  backend\services\deployment_coordinator.py:1009:
+  backend\services\deployment_coordinator.py:1010:    container_id =
+deployment.get("container_id")
+  backend\services\deployment_coordinator.py:1011:    attempt_id =
+deployment.get("attempt_id")
+  backend\services\deployment_coordinator.py:1012:    expected_name =
+f"deploysphere-{d_id}"
+  backend\services\deployment_coordinator.py:1013:    if (
+  backend\services\deployment_coordinator.py:1014:        not
+isinstance(container_id, str)
+  backend\services\deployment_coordinator.py:1015:        or not
+docker_runtime.CONTAINER_ID_PATTERN.fullmatch(container_id)
+  backend\services\deployment_coordinator.py:1016:        or
+deployment.get("container_name") != expected_name
+  backend\services\deployment_coordinator.py:1017:        or not
+isinstance(attempt_id, str)
+  backend\services\deployment_coordinator.py:1018:        or not
+ATTEMPT_ID_PATTERN.fullmatch(attempt_id)
+  backend\services\deployment_coordinator.py:1019:    ):
+  backend\services\deployment_coordinator.py:1074:
+"deployment_reconciliation_conflict",
+  backend\services\deployment_coordinator.py:1075:            "The
+deployment changed before recovery could be reserved.",
+  backend\services\deployment_coordinator.py:1076:        )
+  backend\services\deployment_coordinator.py:1077:
+  backend\services\deployment_coordinator.py:1078:    inspection =
+_inspect_stored_container(container_id, p_id, d_id, timeout)
+  backend\services\deployment_coordinator.py:1079:    verified =
+_verified_runtime_identity(inspection, p_id, d_id, container_id)
+> backend\services\deployment_coordinator.py:1080:    if verified and
+inspection.state == "running" and
+_valid_allocated_port(inspection.allocated_port):
+  backend\services\deployment_coordinator.py:1081:        try:
+  backend\services\deployment_coordinator.py:1082:            health_path =
+_validate_health_path(claimed.get("health_path", "/"))
+  backend\services\deployment_coordinator.py:1083:        except
+DeploymentRequestError:
+  backend\services\deployment_coordinator.py:1084:            health_path =
+None
+  backend\services\deployment_coordinator.py:1085:        if health_path is
+not None:
+  backend\services\deployment_coordinator.py:1086:            return
+_save_readiness_result(
+  backend\services\deployment_coordinator.py:1087:                database,
+  backend\services\deployment_coordinator.py:1088:                claimed,
+  backend\services\deployment_coordinator.py:1089:
+expected_status="checking_ready",
+  backend\services\deployment_coordinator.py:1090:
+container_id=container_id,
+> backend\services\deployment_coordinator.py:1091:
+allocated_port=inspection.allocated_port,
+  backend\services\deployment_coordinator.py:1092:
+health_path=health_path,
+  backend\services\deployment_coordinator.py:1093:            )
+  backend\services\deployment_coordinator.py:1094:
+> backend\services\deployment_coordinator.py:1095:    confirmed_stopped =
+verified and inspection.state in {"created", "exited"}
+  backend\services\deployment_coordinator.py:1096:    confirmed_missing = (
+> backend\services\deployment_coordinator.py:1097:        inspection.outcome
+== "failed"
+  backend\services\deployment_coordinator.py:1098:        and
+inspection.error is not None
+  backend\services\deployment_coordinator.py:1099:        and
+inspection.error.code == "container_not_found"
+  backend\services\deployment_coordinator.py:1100:    )
+  backend\services\deployment_coordinator.py:1101:    if confirmed_stopped
+or confirmed_missing:
+  backend\services\deployment_coordinator.py:1102:        now = _now()
+  backend\services\deployment_coordinator.py:1103:        try:
+  backend\services\deployment_coordinator.py:1104:            reconciled =
+database.deployments.find_one_and_update(
+  backend\services\deployment_coordinator.py:1105:                {
+  backend\services\deployment_coordinator.py:1106:                    "_id":
+d_id,
+  backend\services\deployment_coordinator.py:1107:
+"project_id": p_id,
+  backend\services\deployment_coordinator.py:1108:
+"status": "checking_ready",
+  backend\services\deployment_coordinator.py:1109:
+"container_id": container_id,
+  backend\services\deployment_coordinator.py:1110:
+"container_name": expected_name,
+  backend\services\deployment_coordinator.py:1111:
+"attempt_id": attempt_id,
+  backend\services\deployment_coordinator.py:1112:                },
+  backend\services\deployment_coordinator.py:1113:                {
+  backend\services\deployment_coordinator.py:1114:
+"$set": {
+  backend\services\deployment_coordinator.py:1115:
+"status": "failed",
+> backend\services\deployment_coordinator.py:1116:
+"health_status": "unknown",
+  backend\services\deployment_coordinator.py:1117:
+"updated_at": now,
+  backend\services\deployment_coordinator.py:1118:
+"error": {
+  backend\services\deployment_coordinator.py:1119:
+ "code": RECONCILIATION_ERROR_CODE,
+  backend\services\deployment_coordinator.py:1120:
+ "message": RECONCILIATION_ERROR_MESSAGE,
+  backend\services\deployment_coordinator.py:1121:
+ "occurred_at": now,
+  backend\services\deployment_coordinator.py:1122:                        },
+  backend\services\deployment_coordinator.py:1123:                    }
+  backend\services\deployment_coordinator.py:1124:                },
+  backend\services\deployment_coordinator.py:1125:
+return_document=ReturnDocument.AFTER,
+  backend\services\deployment_coordinator.py:1126:            )
+  backend\services\deployment_coordinator.py:1127:        except
+PyMongoError as error:
+  backend\services\deployment_coordinator.py:1128:            raise
+DeploymentStoreError("MongoDB could not reconcile the deployment.") from
+error
+  backend\services\deployment_coordinator.py:1142:                "status":
+"checking_ready",
+  backend\services\deployment_coordinator.py:1143:
+"container_id": container_id,
+  backend\services\deployment_coordinator.py:1144:
+"container_name": expected_name,
+  backend\services\deployment_coordinator.py:1145:
+"attempt_id": attempt_id,
+  backend\services\deployment_coordinator.py:1146:            },
+  backend\services\deployment_coordinator.py:1147:            {"$set": {
+> backend\services\deployment_coordinator.py:1148:                "status":
+"unknown",
+> backend\services\deployment_coordinator.py:1149:
+"health_status": "unknown",
+  backend\services\deployment_coordinator.py:1150:
+"updated_at": now,
+  backend\services\deployment_coordinator.py:1151:                "error": {
+  backend\services\deployment_coordinator.py:1152:
+"code": "reconciliation_inconclusive",
+> backend\services\deployment_coordinator.py:1153:
+"message": "Docker could not verify a safe deployment state. The active
+reservation remains in place.",
+  backend\services\deployment_coordinator.py:1154:
+"occurred_at": now,
+  backend\services\deployment_coordinator.py:1155:                },
+  backend\services\deployment_coordinator.py:1156:            }},
+  backend\services\deployment_coordinator.py:1157:
+return_document=ReturnDocument.AFTER,
+  backend\services\deployment_coordinator.py:1158:        )
+  backend\services\deployment_coordinator.py:1159:    except PyMongoError as
+error:
+> backend\services\deployment_coordinator.py:1160:        raise
+DeploymentStoreError("MongoDB could not retain the uncertain deployment
+state.") from error
+  backend\services\deployment_coordinator.py:1161:    if retained is None:
+  backend\services\deployment_coordinator.py:1162:        raise
+DeploymentConflictError(
+  backend\services\deployment_coordinator.py:1163:
+"deployment_reconciliation_conflict",
+  backend\services\deployment_coordinator.py:1164:            "The
+deployment changed during recovery; its reservation remains active.",
+  backend\services\deployment_coordinator.py:1165:        )
+  backend\services\deployment_coordinator.py:1166:    return retained
+  backend\services\deployment_coordinator.py:1167:
+  backend\services\deployment_coordinator.py:1168:
+  backend\services\deployment_coordinator.py:1169:def _complete_restart(
+  backend\services\deployment_coordinator.py:1170:    database: Database,
+  backend\services\deployment_coordinator.py:1171:    deployment: dict,
+  backend\services\deployment_coordinator.py:1172:    runtime_result:
+docker_runtime.RuntimeResult,
+  backend\services\deployment_coordinator.py:1173:    *,
+  backend\services\deployment_coordinator.py:1174:    timeout_seconds: int,
+  backend\services\deployment_coordinator.py:1175:) -> dict:
+> backend\services\deployment_coordinator.py:1176:    """Resolve restart
+outcome from Docker and require application readiness."""
+  backend\services\deployment_coordinator.py:1177:    deployment_id =
+deployment["_id"]
+  backend\services\deployment_coordinator.py:1178:    project_id =
+deployment["project_id"]
+  backend\services\deployment_coordinator.py:1179:    container_id =
+deployment.get("container_id")
+  backend\services\deployment_coordinator.py:1180:    attempt_id =
+deployment.get("attempt_id")
+  backend\services\deployment_coordinator.py:1181:    expected_name =
+f"deploysphere-{deployment_id}"
+  backend\services\deployment_coordinator.py:1182:    if not
+isinstance(container_id, str) or not
+docker_runtime.CONTAINER_ID_PATTERN.fullmatch(container_id):
+  backend\services\deployment_coordinator.py:1183:        raise
+DeploymentConflictError(
+  backend\services\deployment_coordinator.py:1184:
+"deployment_identity_unavailable",
+  backend\services\deployment_coordinator.py:1185:            "The
+deployment does not have a valid stored container ID.",
+  backend\services\deployment_coordinator.py:1186:        )
+  backend\services\deployment_coordinator.py:1187:
+  backend\services\deployment_coordinator.py:1188:    result = runtime_result
+  backend\services\deployment_coordinator.py:1189:    running_and_owned = (
+  backend\services\deployment_coordinator.py:1190:
+_verified_runtime_identity(result, project_id, deployment_id, container_id)
+> backend\services\deployment_coordinator.py:1191:        and result.state
+== "running"
+> backend\services\deployment_coordinator.py:1192:        and
+_valid_allocated_port(result.allocated_port)
+  backend\services\deployment_coordinator.py:1193:    )
+  backend\services\deployment_coordinator.py:1194:    if not
+running_and_owned:
+  backend\services\deployment_coordinator.py:1195:        # A failed CLI
+result is not evidence that restart was not accepted.
+  backend\services\deployment_coordinator.py:1196:        result =
+_inspect_stored_container(
+  backend\services\deployment_coordinator.py:1197:            container_id,
+project_id, deployment_id, timeout_seconds
+  backend\services\deployment_coordinator.py:1198:        )
+  backend\services\deployment_coordinator.py:1199:        inspection_owned =
+_verified_runtime_identity(
+  backend\services\deployment_coordinator.py:1200:            result,
+project_id, deployment_id, container_id
+  backend\services\deployment_coordinator.py:1201:        )
+> backend\services\deployment_coordinator.py:1202:        if
+inspection_owned and result.state in {"created", "exited"}:
+  backend\services\deployment_coordinator.py:1203:            now = _now()
+  backend\services\deployment_coordinator.py:1204:            error =
+_safe_error(
+  backend\services\deployment_coordinator.py:1205:
+runtime_result.error,
+  backend\services\deployment_coordinator.py:1206:
+default_code="container_not_running",
+  backend\services\deployment_coordinator.py:1207:
+default_message="Docker confirmed the container is not running after
+restart.",
+  backend\services\deployment_coordinator.py:1208:
+occurred_at=now,
+  backend\services\deployment_coordinator.py:1209:            )
+  backend\services\deployment_coordinator.py:1210:            return
+_update_status(
+  backend\services\deployment_coordinator.py:1211:
+database.deployments,
+  backend\services\deployment_coordinator.py:1212:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:1213:
+project_id=project_id,
+  backend\services\deployment_coordinator.py:1214:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:1215:
+container_name=expected_name,
+  backend\services\deployment_coordinator.py:1216:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:1217:
+expected_status="restarting",
+  backend\services\deployment_coordinator.py:1218:
+target_status="stopped",
+  backend\services\deployment_coordinator.py:1219:
+extra_fields={
+  backend\services\deployment_coordinator.py:1220:
+"stopped_at": now,
+> backend\services\deployment_coordinator.py:1221:
+"health_status": "unknown",
+  backend\services\deployment_coordinator.py:1222:
+"error": error,
+  backend\services\deployment_coordinator.py:1223:                },
+> backend\services\deployment_coordinator.py:1224:
+unset_fields=("allocated_port", "deployment_url"),
+  backend\services\deployment_coordinator.py:1225:                now=now,
+  backend\services\deployment_coordinator.py:1226:            )
+  backend\services\deployment_coordinator.py:1227:
+  backend\services\deployment_coordinator.py:1228:    if not (
+  backend\services\deployment_coordinator.py:1229:
+_verified_runtime_identity(result, project_id, deployment_id, container_id)
+> backend\services\deployment_coordinator.py:1230:        and result.state
+== "running"
+> backend\services\deployment_coordinator.py:1231:        and
+_valid_allocated_port(result.allocated_port)
+  backend\services\deployment_coordinator.py:1232:    ):
+  backend\services\deployment_coordinator.py:1233:        now = _now()
+  backend\services\deployment_coordinator.py:1234:        error =
+_safe_error(
+  backend\services\deployment_coordinator.py:1235:            result.error
+or runtime_result.error,
+> backend\services\deployment_coordinator.py:1236:
+default_code="docker_outcome_indeterminate",
+> backend\services\deployment_coordinator.py:1237:
+default_message="Docker could not confirm the container state after
+restart.",
+  backend\services\deployment_coordinator.py:1238:
+occurred_at=now,
+  backend\services\deployment_coordinator.py:1239:        )
+  backend\services\deployment_coordinator.py:1240:        return
+_update_status(
+  backend\services\deployment_coordinator.py:1241:
+database.deployments,
+  backend\services\deployment_coordinator.py:1242:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:1243:
+project_id=project_id,
+  backend\services\deployment_coordinator.py:1244:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:1245:
+container_name=expected_name,
+  backend\services\deployment_coordinator.py:1246:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:1247:
+expected_status="restarting",
+> backend\services\deployment_coordinator.py:1248:
+target_status="unknown",
+> backend\services\deployment_coordinator.py:1249:
+extra_fields={"error": error, "health_status": "unknown"},
+  backend\services\deployment_coordinator.py:1250:            now=now,
+  backend\services\deployment_coordinator.py:1251:        )
+  backend\services\deployment_coordinator.py:1252:
+  backend\services\deployment_coordinator.py:1253:    try:
+  backend\services\deployment_coordinator.py:1254:        health_path =
+_validate_health_path(deployment.get("health_path", "/"))
+  backend\services\deployment_coordinator.py:1255:    except
+DeploymentRequestError:
+  backend\services\deployment_coordinator.py:1256:        now = _now()
+  backend\services\deployment_coordinator.py:1257:        return
+_update_status(
+  backend\services\deployment_coordinator.py:1258:
+database.deployments,
+  backend\services\deployment_coordinator.py:1259:
+deployment_id=deployment_id,
+  backend\services\deployment_coordinator.py:1260:
+project_id=project_id,
+  backend\services\deployment_coordinator.py:1261:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:1262:
+container_name=expected_name,
+  backend\services\deployment_coordinator.py:1263:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:1264:
+expected_status="restarting",
+> backend\services\deployment_coordinator.py:1265:
+target_status="unknown",
+  backend\services\deployment_coordinator.py:1266:            extra_fields={
+> backend\services\deployment_coordinator.py:1267:
+"health_status": "unknown",
+  backend\services\deployment_coordinator.py:1268:                "error": {
+  backend\services\deployment_coordinator.py:1269:
+"code": "invalid_stored_health_path",
+  backend\services\deployment_coordinator.py:1270:
+"message": "The stored readiness path is invalid; the running container
+remains reserved.",
+  backend\services\deployment_coordinator.py:1271:
+"occurred_at": now,
+  backend\services\deployment_coordinator.py:1272:                },
+  backend\services\deployment_coordinator.py:1273:            },
+  backend\services\deployment_coordinator.py:1274:            now=now,
+  backend\services\deployment_coordinator.py:1275:        )
+  backend\services\deployment_coordinator.py:1276:
+  backend\services\deployment_coordinator.py:1277:    return
+_save_readiness_result(
+  backend\services\deployment_coordinator.py:1278:        database,
+  backend\services\deployment_coordinator.py:1279:        deployment,
+  backend\services\deployment_coordinator.py:1280:
+expected_status="restarting",
+  backend\services\deployment_coordinator.py:1281:
+container_id=container_id,
+> backend\services\deployment_coordinator.py:1282:
+allocated_port=result.allocated_port,
+  backend\services\deployment_coordinator.py:1283:
+health_path=health_path,
+  backend\services\deployment_coordinator.py:1284:    )
+  backend\services\deployment_coordinator.py:1285:
+  backend\services\deployment_coordinator.py:1286:
+  backend\services\deployment_coordinator.py:1287:def _operate_deployment(
+  backend\services\deployment_coordinator.py:1288:    database: Database,
+  backend\services\deployment_coordinator.py:1289:    project_id: ObjectId |
+str,
+  backend\services\deployment_coordinator.py:1290:    deployment_id:
+ObjectId | str,
+  backend\services\deployment_coordinator.py:1291:    *,
+  backend\services\deployment_coordinator.py:1292:    operation:
+Literal["stop", "restart"],
+  backend\services\deployment_coordinator.py:1293:    timeout_seconds: int =
+docker_runtime.DEFAULT_COMMAND_TIMEOUT_SECONDS,
+  backend\services\deployment_coordinator.py:1294:) -> dict:
+  backend\services\deployment_coordinator.py:1304:    }
+  backend\services\deployment_coordinator.py:1305:    if operation not in
+allowed_statuses:
+  backend\services\deployment_coordinator.py:1306:        raise
+ValueError("Unsupported deployment operation.")
+  backend\services\deployment_coordinator.py:1307:    if original_status not
+in allowed_statuses[operation]:
+  backend\services\deployment_coordinator.py:1308:        action = "stopped"
+if operation == "stop" else "restarted"
+  backend\services\deployment_coordinator.py:1309:        raise
+DeploymentConflictError(
+> backend\services\deployment_coordinator.py:1310:
+"invalid_deployment_state",
+> backend\services\deployment_coordinator.py:1311:            f"A deployment
+in {original_status!r} state cannot be {action}.",
+  backend\services\deployment_coordinator.py:1312:        )
+  backend\services\deployment_coordinator.py:1313:
+  backend\services\deployment_coordinator.py:1314:    attempt_id =
+deployment.get("attempt_id")
+  backend\services\deployment_coordinator.py:1315:    container_id =
+deployment.get("container_id")
+  backend\services\deployment_coordinator.py:1316:    expected_name =
+f"deploysphere-{deployment.get('_id')}"
+  backend\services\deployment_coordinator.py:1317:    container_name =
+deployment.get("container_name")
+  backend\services\deployment_coordinator.py:1318:    if (
+  backend\services\deployment_coordinator.py:1319:        not
+isinstance(attempt_id, str)
+  backend\services\deployment_coordinator.py:1320:        or not attempt_id
+  backend\services\deployment_coordinator.py:1321:        or not
+isinstance(container_id, str)
+  backend\services\deployment_coordinator.py:1322:        or not container_id
+  backend\services\deployment_coordinator.py:1323:        or container_name
+!= expected_name
+  backend\services\deployment_coordinator.py:1350:                "Another
+active deployment already exists for this project.",
+  backend\services\deployment_coordinator.py:1351:            ) from error
+  backend\services\deployment_coordinator.py:1352:        raise
+  backend\services\deployment_coordinator.py:1353:
+  backend\services\deployment_coordinator.py:1354:    try:
+  backend\services\deployment_coordinator.py:1355:        runtime_operation
+= (
+> backend\services\deployment_coordinator.py:1356:
+docker_runtime.stop_container if operation == "stop" else
+docker_runtime.restart_container
+  backend\services\deployment_coordinator.py:1357:        )
+  backend\services\deployment_coordinator.py:1358:        result =
+runtime_operation(
+  backend\services\deployment_coordinator.py:1359:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:1360:
+project_id=project_id_value,
+  backend\services\deployment_coordinator.py:1361:
+deployment_id=deployment_id_value,
+  backend\services\deployment_coordinator.py:1362:
+timeout_seconds=timeout_seconds,
+  backend\services\deployment_coordinator.py:1363:        )
+  backend\services\deployment_coordinator.py:1364:    except Exception:
+  backend\services\deployment_coordinator.py:1365:        result =
+docker_runtime.RuntimeResult(
+  backend\services\deployment_coordinator.py:1366:
+operation=operation,
+> backend\services\deployment_coordinator.py:1367:
+outcome="indeterminate",
+  backend\services\deployment_coordinator.py:1368:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:1369:
+container_name=deployment.get("container_name"),
+  backend\services\deployment_coordinator.py:1370:
+error=docker_runtime.RuntimeError(
+> backend\services\deployment_coordinator.py:1371:
+"docker_outcome_indeterminate",
+> backend\services\deployment_coordinator.py:1372:                f"The
+Docker {operation} outcome could not be confirmed.",
+  backend\services\deployment_coordinator.py:1373:            ),
+  backend\services\deployment_coordinator.py:1374:        )
+  backend\services\deployment_coordinator.py:1375:
+  backend\services\deployment_coordinator.py:1376:    if operation ==
+"restart":
+  backend\services\deployment_coordinator.py:1377:        return
+_complete_restart(
+  backend\services\deployment_coordinator.py:1378:            database,
+  backend\services\deployment_coordinator.py:1379:            deployment,
+  backend\services\deployment_coordinator.py:1380:            result,
+  backend\services\deployment_coordinator.py:1381:
+timeout_seconds=timeout_seconds,
+  backend\services\deployment_coordinator.py:1382:        )
+  backend\services\deployment_coordinator.py:1383:
+  backend\services\deployment_coordinator.py:1384:    succeeded = (
+> backend\services\deployment_coordinator.py:1385:        result.outcome ==
+"succeeded"
+  backend\services\deployment_coordinator.py:1386:        and result.owned
+is True
+> backend\services\deployment_coordinator.py:1387:        and result.state
+== ("exited" if operation == "stop" else "running")
+  backend\services\deployment_coordinator.py:1388:        and (
+  backend\services\deployment_coordinator.py:1389:            operation ==
+"stop"
+  backend\services\deployment_coordinator.py:1390:            or (
+> backend\services\deployment_coordinator.py:1391:
+isinstance(result.allocated_port, int)
+> backend\services\deployment_coordinator.py:1392:                and not
+isinstance(result.allocated_port, bool)
+> backend\services\deployment_coordinator.py:1393:                and 1 <=
+result.allocated_port <= 65535
+  backend\services\deployment_coordinator.py:1394:            )
+  backend\services\deployment_coordinator.py:1395:        )
+  backend\services\deployment_coordinator.py:1396:    )
+> backend\services\deployment_coordinator.py:1397:    outcome_known_failed =
+result.outcome == "failed" and result.owned is not False
+  backend\services\deployment_coordinator.py:1398:    if succeeded:
+  backend\services\deployment_coordinator.py:1399:        target_status =
+"stopped" if operation == "stop" else "running"
+  backend\services\deployment_coordinator.py:1400:        extra_fields = (
+  backend\services\deployment_coordinator.py:1401:            {"stopped_at":
+_now()}
+  backend\services\deployment_coordinator.py:1402:            if operation
+== "stop"
+  backend\services\deployment_coordinator.py:1403:            else {
+> backend\services\deployment_coordinator.py:1404:
+"allocated_port": result.allocated_port,
+> backend\services\deployment_coordinator.py:1405:
+"deployment_url": f"http://127.0.0.1:{result.allocated_port}",
+  backend\services\deployment_coordinator.py:1406:
+"started_at": _now(),
+  backend\services\deployment_coordinator.py:1407:            }
+  backend\services\deployment_coordinator.py:1408:        )
+  backend\services\deployment_coordinator.py:1409:        unset_fields = (
+> backend\services\deployment_coordinator.py:1410:
+("allocated_port", "deployment_url", "error")
+  backend\services\deployment_coordinator.py:1411:            if operation
+== "stop"
+  backend\services\deployment_coordinator.py:1412:            else
+("stopped_at", "error")
+  backend\services\deployment_coordinator.py:1413:        )
+> backend\services\deployment_coordinator.py:1414:    elif
+outcome_known_failed:
+  backend\services\deployment_coordinator.py:1415:        target_status =
+original_status
+  backend\services\deployment_coordinator.py:1416:        extra_fields = {
+  backend\services\deployment_coordinator.py:1417:            "error":
+_safe_error(
+  backend\services\deployment_coordinator.py:1418:
+result.error,
+  backend\services\deployment_coordinator.py:1419:
+default_code="docker_command_failed",
+  backend\services\deployment_coordinator.py:1420:
+default_message=f"Docker could not {operation} the container.",
+  backend\services\deployment_coordinator.py:1421:
+occurred_at=_now(),
+  backend\services\deployment_coordinator.py:1422:            )
+  backend\services\deployment_coordinator.py:1423:        }
+  backend\services\deployment_coordinator.py:1424:        unset_fields = ()
+  backend\services\deployment_coordinator.py:1425:    else:
+> backend\services\deployment_coordinator.py:1426:        target_status =
+"unknown"
+  backend\services\deployment_coordinator.py:1427:        extra_fields = {
+  backend\services\deployment_coordinator.py:1428:            "error":
+_safe_error(
+  backend\services\deployment_coordinator.py:1429:
+result.error,
+> backend\services\deployment_coordinator.py:1430:
+default_code="docker_outcome_indeterminate",
+> backend\services\deployment_coordinator.py:1431:
+default_message=f"The Docker {operation} outcome is unknown.",
+  backend\services\deployment_coordinator.py:1432:
+occurred_at=_now(),
+  backend\services\deployment_coordinator.py:1433:            )
+  backend\services\deployment_coordinator.py:1434:        }
+> backend\services\deployment_coordinator.py:1435:        unset_fields =
+("allocated_port", "deployment_url")
+  backend\services\deployment_coordinator.py:1436:
+  backend\services\deployment_coordinator.py:1437:    try:
+  backend\services\deployment_coordinator.py:1438:        return
+_update_status(
+  backend\services\deployment_coordinator.py:1439:
+database.deployments,
+  backend\services\deployment_coordinator.py:1440:
+deployment_id=deployment_id_value,
+  backend\services\deployment_coordinator.py:1441:
+project_id=project_id_value,
+  backend\services\deployment_coordinator.py:1442:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:1443:
+container_name=container_name,
+  backend\services\deployment_coordinator.py:1444:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:1445:
+expected_status=transitional_status,
+  backend\services\deployment_coordinator.py:1446:
+target_status=target_status,
+  backend\services\deployment_coordinator.py:1447:
+extra_fields=extra_fields,
+  backend\services\deployment_coordinator.py:1448:
+unset_fields=unset_fields,
+  backend\services\deployment_coordinator.py:1449:            now=_now(),
+  backend\services\deployment_coordinator.py:1450:        )
+  backend\services\deployment_coordinator.py:1451:    except
+DeploymentStoreError:
+> backend\services\deployment_coordinator.py:1452:
+_emergency_mark_unknown(
+  backend\services\deployment_coordinator.py:1453:
+database.deployments,
+  backend\services\deployment_coordinator.py:1454:
+deployment_id=deployment_id_value,
+  backend\services\deployment_coordinator.py:1455:
+project_id=project_id_value,
+  backend\services\deployment_coordinator.py:1456:
+container_name=container_name,
+  backend\services\deployment_coordinator.py:1457:
+expected_container_ids=(container_id,),
+  backend\services\deployment_coordinator.py:1458:
+attempt_id=attempt_id,
+  backend\services\deployment_coordinator.py:1459:
+expected_statuses=(transitional_status,),
+  backend\services\deployment_coordinator.py:1460:
+container_id=container_id,
+  backend\services\deployment_coordinator.py:1461:
+code="mongodb_persistence_failed",
+> backend\services\deployment_coordinator.py:1462:
+message=f"Failed to persist deployment state after Docker {operation}.",
+  backend\services\deployment_coordinator.py:1463:        )
+  backend\services\deployment_coordinator.py:1464:        raise
+  backend\services\deployment_coordinator.py:1465:
+  backend\services\deployment_coordinator.py:1466:
+  backend\services\deployment_coordinator.py:1467:def stop_deployment(
+  backend\services\deployment_coordinator.py:1468:    database: Database,
+  backend\services\deployment_coordinator.py:1469:    project_id: ObjectId |
+str,
+  backend\services\deployment_coordinator.py:1470:    deployment_id:
+ObjectId | str,
+  backend\services\deployment_coordinator.py:1471:    *,
+  backend\services\deployment_coordinator.py:1472:    timeout_seconds: int =
+docker_runtime.DEFAULT_COMMAND_TIMEOUT_SECONDS,
+  backend\services\deployment_coordinator.py:1473:) -> dict:
+  backend\services\deployment_coordinator.py:1474:    """Stop a running
+deployment without removing its container."""
+
+
+PS C:\Users\byrik\OneDrive\Desktop\DeploySphere> Select-String `
+>>     -Path .\backend\routers\deployments.py `
+>>     -Pattern "create_deployment|start_container|unknown|deployment_status|status" `
+>>     -Context 5,10
+
+  backend\routers\deployments.py:34:    """Public deployment fields;
+reservation internals are omitted."""
+  backend\routers\deployments.py:35:
+  backend\routers\deployments.py:36:    id: str
+  backend\routers\deployments.py:37:    project_id: str
+  backend\routers\deployments.py:38:    image_build_id: str | None = None
+> backend\routers\deployments.py:39:    status: str
+  backend\routers\deployments.py:40:    commit_hash: str | None = None
+  backend\routers\deployments.py:41:    image_tag: str | None = None
+  backend\routers\deployments.py:42:    container_port: int | None = None
+  backend\routers\deployments.py:43:    allocated_port: int | None = None
+  backend\routers\deployments.py:44:    health_path: str | None = None
+> backend\routers\deployments.py:45:    health_status: str | None = None
+  backend\routers\deployments.py:46:    health_checked_at: datetime | None =
+None
+  backend\routers\deployments.py:47:    deployment_url: str | None = None
+  backend\routers\deployments.py:48:    error: DeploymentErrorResponse |
+None = None
+  backend\routers\deployments.py:49:    created_at: datetime
+  backend\routers\deployments.py:50:    updated_at: datetime | None = None
+  backend\routers\deployments.py:51:    started_at: datetime | None = None
+  backend\routers\deployments.py:52:    stopped_at: datetime | None = None
+  backend\routers\deployments.py:53:
+  backend\routers\deployments.py:54:
+  backend\routers\deployments.py:55:def _as_utc(value: datetime) -> datetime:
+  backend\routers\deployments.py:66:        image_build_id=(
+  backend\routers\deployments.py:67:
+str(document["image_build_id"])
+  backend\routers\deployments.py:68:            if
+document.get("image_build_id") is not None
+  backend\routers\deployments.py:69:            else None
+  backend\routers\deployments.py:70:        ),
+> backend\routers\deployments.py:71:        status=document["status"],
+  backend\routers\deployments.py:72:
+commit_hash=document.get("commit_hash"),
+  backend\routers\deployments.py:73:
+image_tag=document.get("docker_image"),
+  backend\routers\deployments.py:74:
+container_port=document.get("container_port"),
+  backend\routers\deployments.py:75:
+allocated_port=document.get("allocated_port"),
+  backend\routers\deployments.py:76:
+health_path=document.get("health_path"),
+> backend\routers\deployments.py:77:
+health_status=document.get("health_status"),
+  backend\routers\deployments.py:78:        health_checked_at=(
+  backend\routers\deployments.py:79:
+_as_utc(document["health_checked_at"])
+  backend\routers\deployments.py:80:            if
+isinstance(document.get("health_checked_at"), datetime)
+  backend\routers\deployments.py:81:            else None
+  backend\routers\deployments.py:82:        ),
+  backend\routers\deployments.py:83:
+deployment_url=document.get("deployment_url"),
+  backend\routers\deployments.py:84:        error=(
+  backend\routers\deployments.py:85:            {
+  backend\routers\deployments.py:86:                "code": error["code"],
+  backend\routers\deployments.py:87:                "message":
+error["message"],
+  backend\routers\deployments.py:110:
+  backend\routers\deployments.py:111:
+  backend\routers\deployments.py:112:def _project_object_id(project_id: str)
+-> ObjectId:
+  backend\routers\deployments.py:113:    """Validate and convert a route
+project ID."""
+  backend\routers\deployments.py:114:    if not
+ObjectId.is_valid(project_id):
+> backend\routers\deployments.py:115:        raise
+HTTPException(status_code=400, detail="The project ID is invalid.")
+  backend\routers\deployments.py:116:    return ObjectId(project_id)
+  backend\routers\deployments.py:117:
+  backend\routers\deployments.py:118:
+  backend\routers\deployments.py:119:def
+_deployment_object_id(deployment_id: str) -> ObjectId:
+  backend\routers\deployments.py:120:    """Validate and convert a route
+deployment ID."""
+  backend\routers\deployments.py:121:    if not
+ObjectId.is_valid(deployment_id):
+> backend\routers\deployments.py:122:        raise
+HTTPException(status_code=400, detail="The deployment ID is invalid.")
+  backend\routers\deployments.py:123:    return ObjectId(deployment_id)
+  backend\routers\deployments.py:124:
+  backend\routers\deployments.py:125:
+  backend\routers\deployments.py:126:def _require_project(project_id:
+ObjectId) -> None:
+> backend\routers\deployments.py:127:    """Return 404 for unknown projects
+and 503 for MongoDB failures."""
+  backend\routers\deployments.py:128:    try:
+  backend\routers\deployments.py:129:        if
+connection.database.projects.find_one({"_id": project_id}) is None:
+> backend\routers\deployments.py:130:            raise
+HTTPException(status_code=404, detail="Project not found.")
+  backend\routers\deployments.py:131:    except PyMongoError as error:
+> backend\routers\deployments.py:132:        raise
+HTTPException(status_code=503, detail="MongoDB could not load the project.")
+from error
+  backend\routers\deployments.py:133:
+  backend\routers\deployments.py:134:
+  backend\routers\deployments.py:135:def _raise_service_error(error:
+Exception) -> None:
+  backend\routers\deployments.py:136:    """Translate coordinator and
+database errors into HTTP responses."""
+  backend\routers\deployments.py:137:    if isinstance(error,
+coordinator.DeploymentRequestError):
+> backend\routers\deployments.py:138:        raise
+HTTPException(status_code=error.status_code, detail=error.message) from error
+  backend\routers\deployments.py:139:    if isinstance(error,
+coordinator.DeploymentConflictError):
+> backend\routers\deployments.py:140:        raise
+HTTPException(status_code=409, detail=error.message) from error
+  backend\routers\deployments.py:141:    if isinstance(error,
+(coordinator.DeploymentStoreError, PyMongoError)):
+> backend\routers\deployments.py:142:        raise
+HTTPException(status_code=503, detail="MongoDB could not load or save the
+deployment.") from error
+  backend\routers\deployments.py:143:    raise error
+  backend\routers\deployments.py:144:
+  backend\routers\deployments.py:145:
+  backend\routers\deployments.py:146:@router.post(
+  backend\routers\deployments.py:147:    "/{project_id}/deployments",
+  backend\routers\deployments.py:148:    response_model=DeploymentResponse,
+  backend\routers\deployments.py:149:)
+  backend\routers\deployments.py:150:def create_project_deployment(
+  backend\routers\deployments.py:151:    project_id: str,
+  backend\routers\deployments.py:152:    request: DeploymentCreate,
+  backend\routers\deployments.py:169:
+coordinator.DeploymentConflictError,
+  backend\routers\deployments.py:170:
+coordinator.DeploymentStoreError,
+  backend\routers\deployments.py:171:        PyMongoError,
+  backend\routers\deployments.py:172:    ) as error:
+  backend\routers\deployments.py:173:        _raise_service_error(error)
+> backend\routers\deployments.py:174:    response.status_code = 200 if
+replay else 201
+  backend\routers\deployments.py:175:    return _format_deployment(document)
+  backend\routers\deployments.py:176:
+  backend\routers\deployments.py:177:
+  backend\routers\deployments.py:178:@router.get(
+  backend\routers\deployments.py:179:    "/{project_id}/deployments",
+  backend\routers\deployments.py:180:
+response_model=list[DeploymentResponse],
+  backend\routers\deployments.py:181:)
+  backend\routers\deployments.py:182:def get_project_deployments(
+  backend\routers\deployments.py:183:    project_id: str,
+  backend\routers\deployments.py:184:    skip: int = Query(default=0, ge=0,
+le=10_000),
+  backend\routers\deployments.py:211:    try:
+  backend\routers\deployments.py:212:        document =
+coordinator.get_active_deployment(connection.database, object_id)
+  backend\routers\deployments.py:213:    except
+(coordinator.DeploymentStoreError, PyMongoError) as error:
+  backend\routers\deployments.py:214:        _raise_service_error(error)
+  backend\routers\deployments.py:215:    if document is None:
+> backend\routers\deployments.py:216:        raise
+HTTPException(status_code=404, detail="No active deployment was found.")
+  backend\routers\deployments.py:217:    return _format_deployment(document)
+  backend\routers\deployments.py:218:
+  backend\routers\deployments.py:219:
+  backend\routers\deployments.py:220:@router.get(
+  backend\routers\deployments.py:221:
+"/{project_id}/deployments/{deployment_id}",
+  backend\routers\deployments.py:222:    response_model=DeploymentResponse,
+  backend\routers\deployments.py:223:)
+  backend\routers\deployments.py:224:def get_project_deployment(project_id:
+str, deployment_id: str) -> DeploymentResponse:
+  backend\routers\deployments.py:225:    """Return one deployment only when
+it belongs to the requested project."""
+  backend\routers\deployments.py:226:    project_object_id =
+_project_object_id(project_id)
+  backend\routers\deployments.py:231:            connection.database,
+project_object_id, deployment_object_id
+  backend\routers\deployments.py:232:        )
+  backend\routers\deployments.py:233:    except
+(coordinator.DeploymentStoreError, PyMongoError) as error:
+  backend\routers\deployments.py:234:        _raise_service_error(error)
+  backend\routers\deployments.py:235:    if document is None:
+> backend\routers\deployments.py:236:        raise
+HTTPException(status_code=404, detail="Deployment not found.")
+  backend\routers\deployments.py:237:    return _format_deployment(document)
+  backend\routers\deployments.py:238:
+  backend\routers\deployments.py:239:
+  backend\routers\deployments.py:240:@router.post(
+  backend\routers\deployments.py:241:
+"/{project_id}/deployments/{deployment_id}/stop",
+  backend\routers\deployments.py:242:    response_model=DeploymentResponse,
+  backend\routers\deployments.py:243:)
+  backend\routers\deployments.py:244:def stop_project_deployment(project_id:
+str, deployment_id: str) -> DeploymentResponse:
+  backend\routers\deployments.py:245:    """Stop the project-owned
+deployment without removing its container."""
+  backend\routers\deployments.py:246:    project_object_id =
+_project_object_id(project_id)
+  backend\routers\deployments.py:286:@router.post(
+  backend\routers\deployments.py:287:
+"/{project_id}/deployments/{deployment_id}/reconcile",
+  backend\routers\deployments.py:288:    response_model=DeploymentResponse,
+  backend\routers\deployments.py:289:)
+  backend\routers\deployments.py:290:def
+reconcile_project_deployment(project_id: str, deployment_id: str) ->
+DeploymentResponse:
+> backend\routers\deployments.py:291:    """Release an unknown deployment
+only after ownership-verified inspection."""
+  backend\routers\deployments.py:292:    project_object_id =
+_project_object_id(project_id)
+  backend\routers\deployments.py:293:    deployment_object_id =
+_deployment_object_id(deployment_id)
+  backend\routers\deployments.py:294:    _require_project(project_object_id)
+  backend\routers\deployments.py:295:    try:
+> backend\routers\deployments.py:296:        document =
+coordinator.reconcile_unknown_deployment(
+  backend\routers\deployments.py:297:            connection.database,
+project_object_id, deployment_object_id
+  backend\routers\deployments.py:298:        )
+  backend\routers\deployments.py:299:    except (
+  backend\routers\deployments.py:300:
+coordinator.DeploymentRequestError,
+  backend\routers\deployments.py:301:
+coordinator.DeploymentConflictError,
+  backend\routers\deployments.py:302:
+coordinator.DeploymentStoreError,
+  backend\routers\deployments.py:303:        PyMongoError,
+  backend\routers\deployments.py:304:    ) as error:
+  backend\routers\deployments.py:305:        _raise_service_error(error)
+  backend\routers\deployments.py:306:    return _format_deployment(document)
+
+
+PS C:\Users\byrik\OneDrive\Desktop\DeploySphere> Get-Content .\tests\test_deployment_workflow_api.py |
+>>     Select-Object -Skip 125 -First 65
+    registration = http.post(
+        "/api/projects",
+        json={
+            "name": "End-to-end deployment",
+            "repository_url": f"https://github.com/example/workflow-{uuid4().hex}",
+            "branch": "main",
+        },
+    )
+    assert registration.status_code == 201
+    project = registration.json()
+    project_id = project["id"]
+
+    cloned = http.post(f"/api/projects/{project_id}/clone")
+    assert cloned.status_code == 201
+    assert cloned.json()["status"] == "cloned"
+
+    detection = http.post(f"/api/projects/{project_id}/detect")
+    assert detection.status_code == 201
+    assert detection.json()["status"] == "completed"
+
+    build = http.post(f"/api/projects/{project_id}/build")
+    assert build.status_code == 201
+    assert build.json()["status"] == "succeeded"
+    build_id = build.json()["id"]
+
+    deployment_request = {
+        "image_build_id": build_id,
+        "container_port": 8080,
+    }
+    headers = {"Idempotency-Key": "e2e-deployment-request"}
+    created = http.post(
+        f"/api/projects/{project_id}/deployments",
+        json=deployment_request,
+        headers=headers,
+    )
+    assert created.status_code == 201
+    deployment = created.json()
+    deployment_id = deployment["id"]
+    assert deployment["status"] == "running"
+    assert deployment["deployment_url"] == "http://127.0.0.1:49152"
+
+    replay = http.post(
+        f"/api/projects/{project_id}/deployments",
+        json=deployment_request,
+        headers=headers,
+    )
+    assert replay.status_code == 200
+    assert replay.json()["id"] == deployment_id
+
+    active = http.get(f"/api/projects/{project_id}/deployments/active")
+    history = http.get(f"/api/projects/{project_id}/deployments")
+    details = http.get(f"/api/projects/{project_id}/deployments/{deployment_id}")
+    assert active.status_code == 200
+    assert active.json()["id"] == deployment_id
+    assert history.status_code == 200
+    assert [item["id"] for item in history.json()] == [deployment_id]
+    assert details.status_code == 200
+    assert details.json()["status"] == "running"
+
+    stopped = http.post(
+        f"/api/projects/{project_id}/deployments/{deployment_id}/stop"
+    )
+    assert stopped.status_code == 200
+    assert stopped.json()["status"] == "stopped"
+    assert http.get(f"/api/projects/{project_id}/deployments/active").status_code == 404
+PS C:\Users\byrik\OneDrive\Desktop\DeploySphere>

@@ -1,0 +1,22 @@
+[Unit]
+Description=DeploySphere Docker Compose stack with Kubernetes provider enabled
+Requires=docker.service deploysphere-kubeconfig-sync.service
+After=docker.service network-online.target deploysphere-kubeconfig-sync.service deploysphere-compose.service
+Wants=network-online.target
+PartOf=docker.service
+Conflicts=deploysphere-compose.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/home/ubuntu/deploysphere
+Environment=DEPLOYSPHERE_KUBECONFIG_HOST_PATH=/run/deploysphere/kubernetes
+ExecStartPre=/usr/local/sbin/deploysphere-control-plane-imds-firewall.py apply
+ExecStartPre=/usr/bin/python3 /usr/local/sbin/deploysphere-check-kubeconfig.py
+ExecStart=/usr/bin/docker compose --project-directory /home/ubuntu/deploysphere --env-file /home/ubuntu/deploysphere/.env -f /home/ubuntu/deploysphere/docker-compose.yml -f /home/ubuntu/deploysphere/docker-compose.monitoring.yml -f /home/ubuntu/deploysphere/docker-compose.aws.yml -f /home/ubuntu/deploysphere/docker-compose.kubernetes.yml up -d
+ExecStop=/usr/bin/docker compose --project-directory /home/ubuntu/deploysphere --env-file /home/ubuntu/deploysphere/.env -f /home/ubuntu/deploysphere/docker-compose.yml -f /home/ubuntu/deploysphere/docker-compose.monitoring.yml -f /home/ubuntu/deploysphere/docker-compose.aws.yml -f /home/ubuntu/deploysphere/docker-compose.kubernetes.yml stop
+TimeoutStartSec=15min
+TimeoutStopSec=2min
+
+[Install]
+WantedBy=multi-user.target

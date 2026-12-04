@@ -69,7 +69,7 @@ function PlanCard({ title, plan, covered = false }) {
   )
 }
 
-export default function MongoDBInsights({ projects = [] }) {
+export default function MongoDBInsights({ projects = [], onCountsChange }) {
   const [selectedProjectId, setSelectedProjectId] = useState(null)
 
   // null means no explicit selection yet. Use the first project as the default.
@@ -93,7 +93,10 @@ export default function MongoDBInsights({ projects = [] }) {
 
     fetchDeploymentStatusCounts()
       .then((result) => {
-        if (current) setCounts(result)
+        if (current) {
+          setCounts(result)
+          onCountsChange?.(result)
+        }
       })
       .catch((error) => {
         if (current) setCountsError(errorMessage(error))
@@ -105,7 +108,7 @@ export default function MongoDBInsights({ projects = [] }) {
     return () => {
       current = false
     }
-  }, [])
+  }, [onCountsChange])
 
   // Used by the manual refresh button.
   const loadCounts = useCallback(async () => {
@@ -115,12 +118,13 @@ export default function MongoDBInsights({ projects = [] }) {
     try {
       const result = await fetchDeploymentStatusCounts()
       setCounts(result)
+      onCountsChange?.(result)
     } catch (error) {
       setCountsError(errorMessage(error))
     } finally {
       setCountsLoading(false)
     }
-  }, [])
+  }, [onCountsChange])
 
   // Load query plans whenever the selected project changes.
   useEffect(() => {

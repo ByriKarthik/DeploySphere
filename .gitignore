@@ -87,3 +87,17 @@ ehthumbs.db
 *.swp
 *.swo
 *~
+
+# Terraform local data, state, plans, variable files and credentials
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.plan
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+*.pem
+*.ppk
+*.key
+*.secret

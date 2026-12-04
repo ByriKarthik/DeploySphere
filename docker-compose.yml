@@ -1,0 +1,168 @@
+services:
+  mongodb:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - mongodb_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - internal
+
+  backend:
+    image: ${DEPLOYSPHERE_BACKEND_IMAGE:-deploysphere-backend:local}
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      MONGODB_URI: mongodb://mongodb:27017
+      MONGODB_DATABASE: ${MONGODB_DATABASE:-deploysphere}
+      DEPLOYSPHERE_WORKSPACE_ROOT: /workspaces
+      DEPLOYSPHERE_READINESS_PROBE_IMAGE: ${DEPLOYSPHERE_BACKEND_IMAGE:-deploysphere-backend:local}
+      DEPLOYSPHERE_PUBLIC_BASE_URL: ${DEPLOYSPHERE_PUBLIC_BASE_URL:-}
+      DEPLOYSPHERE_ECR_REGION: ${DEPLOYSPHERE_ECR_REGION:-}
+      DEPLOYSPHERE_ECR_REPOSITORY_URI: ${DEPLOYSPHERE_ECR_REPOSITORY_URI:-}
+      DEPLOYSPHERE_KUBECONFIG: ${DEPLOYSPHERE_KUBECONFIG:-/run/secrets/deploysphere-kubeconfig}
+      DEPLOYSPHERE_KUBERNETES_NAMESPACE: ${DEPLOYSPHERE_KUBERNETES_NAMESPACE:-deploysphere}
+      DEPLOYSPHERE_KUBERNETES_NODE_IP: ${DEPLOYSPHERE_KUBERNETES_NODE_IP:-}
+      DEPLOYSPHERE_KUBERNETES_IMAGE_PULL_SECRET: ${DEPLOYSPHERE_KUBERNETES_IMAGE_PULL_SECRET:-deploysphere-ecr}
+      DEPLOYSPHERE_GIT_TIMEOUT_SECONDS: ${DEPLOYSPHERE_GIT_TIMEOUT_SECONDS:-300}
+      DEPLOYSPHERE_DETECTION_MAX_DEPTH: ${DEPLOYSPHERE_DETECTION_MAX_DEPTH:-12}
+      DEPLOYSPHERE_DETECTION_MAX_ENTRIES: ${DEPLOYSPHERE_DETECTION_MAX_ENTRIES:-10000}
+      DEPLOYSPHERE_DETECTION_MAX_FILE_SIZE_BYTES: ${DEPLOYSPHERE_DETECTION_MAX_FILE_SIZE_BYTES:-1048576}
+      DEPLOYSPHERE_DETECTION_MAX_SCAN_SECONDS: ${DEPLOYSPHERE_DETECTION_MAX_SCAN_SECONDS:-10}
+      DEPLOYSPHERE_BUILD_MAX_CONTEXT_BYTES: ${DEPLOYSPHERE_BUILD_MAX_CONTEXT_BYTES:-1073741824}
+      DEPLOYSPHERE_BUILD_MAX_FILES: ${DEPLOYSPHERE_BUILD_MAX_FILES:-20000}
+      DEPLOYSPHERE_BUILD_MAX_ENTRIES: ${DEPLOYSPHERE_BUILD_MAX_ENTRIES:-50000}
+      DEPLOYSPHERE_BUILD_MAX_FILE_SIZE_BYTES: ${DEPLOYSPHERE_BUILD_MAX_FILE_SIZE_BYTES:-104857600}
+      DEPLOYSPHERE_BUILD_MAX_DEPTH: ${DEPLOYSPHERE_BUILD_MAX_DEPTH:-32}
+      DEPLOYSPHERE_BUILD_TIMEOUT_SECONDS: ${DEPLOYSPHERE_BUILD_TIMEOUT_SECONDS:-1800}
+      DEPLOYSPHERE_BUILD_MAX_OUTPUT_BYTES: ${DEPLOYSPHERE_BUILD_MAX_OUTPUT_BYTES:-10485760}
+      DEPLOYSPHERE_BUILD_MAX_OUTPUT_LINES: ${DEPLOYSPHERE_BUILD_MAX_OUTPUT_LINES:-100000}
+    volumes:
+      - ${DEPLOYSPHERE_HOST_WORKSPACE_DIR:-./data/workspaces}:/workspaces
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/health', timeout=4)"]
+      interval: 15s
+      timeout: 6s
+      retries: 5
+      start_period: 30s
+    networks:
+      - internal
+      - metadata
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE_URL: /api
+    restart: unless-stopped
+    ports:
+      - "${DEPLOYSPHERE_HTTP_PORT:-80}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - internal
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=2GB
+      - --web.enable-lifecycle
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    mem_limit: 384m
+    cpus: 0.50
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/healthy"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    networks:
+      - monitoring
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in the host .env file}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    mem_limit: 384m
+    cpus: 0.50
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    networks:
+      - monitoring
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    restart: unless-stopped
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/rootfs
+      - --web.listen-address=:9100
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|var/lib/docker/.+)($|/)
+    pid: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro,rslave
+    mem_limit: 64m
+    cpus: 0.25
+    networks:
+      - monitoring
+
+volumes:
+  mongodb_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  internal:
+    driver: bridge
+  metadata:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-ds-imds
+  monitoring:
+    driver: bridge

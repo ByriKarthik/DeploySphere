@@ -1,6 +1,6 @@
 """Mocked API tests for project-scoped deployment endpoints."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from bson import ObjectId
@@ -64,6 +64,9 @@ def _deployment_document(project_id: ObjectId, *, status: str = "running") -> di
         "container_port": 8080,
         "allocated_port": 49152,
         "deployment_url": "http://127.0.0.1:49152",
+        "health_path": "/health",
+        "health_status": "ready",
+        "health_checked_at": now,
         "created_at": now,
         "updated_at": now,
         "started_at": now,
@@ -85,7 +88,11 @@ def test_create_deployment_uses_explicit_build_and_idempotency(
     monkeypatch.setattr(coordinator, "deploy_project", fake_deploy)
     response = http.post(
         f"/api/projects/{project_id}/deployments",
-        json={"image_build_id": str(document["image_build_id"]), "container_port": 8080},
+        json={
+            "image_build_id": str(document["image_build_id"]),
+            "container_port": 8080,
+            "health_path": "/health",
+        },
         headers={"Idempotency-Key": "request-1"},
     )
 
@@ -96,6 +103,7 @@ def test_create_deployment_uses_explicit_build_and_idempotency(
         "image_build_id": str(document["image_build_id"]),
         "container_port": 8080,
         "idempotency_key": "request-1",
+        "health_path": "/health",
     }
     payload = response.json()
     assert payload["id"] == str(document["_id"])
@@ -105,6 +113,68 @@ def test_create_deployment_uses_explicit_build_and_idempotency(
     assert "container_id" not in payload
     assert "workspace_id" not in payload
     assert "detection_id" not in payload
+
+
+def test_create_deployment_defaults_omitted_health_path_to_root(api_database, monkeypatch):
+    _, project_id = api_database
+    document = _deployment_document(project_id)
+    calls = []
+
+    def fake_deploy(database, **kwargs):
+        calls.append(kwargs)
+        return document, False
+
+    monkeypatch.setattr(coordinator, "deploy_project", fake_deploy)
+    response = http.post(
+        f"/api/projects/{project_id}/deployments",
+        json={"image_build_id": str(document["image_build_id"]), "container_port": 8080},
+        headers={"Idempotency-Key": "request-default-health"},
+    )
+
+    assert response.status_code == 201
+    assert len(calls) == 1
+    assert calls[0]["health_path"] == "/"
+
+
+@pytest.mark.parametrize("include_readiness", [True, False])
+def test_deployment_readiness_fields_are_serialized_and_private_fields_are_excluded(
+    api_database, monkeypatch, include_readiness
+):
+    _, project_id = api_database
+    document = _deployment_document(project_id)
+    document["health_checked_at"] = datetime(2026, 5, 10, 12, 30, 0)
+    if not include_readiness:
+        for field in ("health_path", "health_status", "health_checked_at"):
+            document.pop(field)
+    monkeypatch.setattr(coordinator, "get_deployment", lambda *_args: document)
+
+    response = http.get(
+        f"/api/projects/{project_id}/deployments/{document['_id']}"
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    if include_readiness:
+        assert payload["health_path"] == "/health"
+        assert payload["health_status"] == "ready"
+        serialized_time = datetime.fromisoformat(
+            payload["health_checked_at"].replace("Z", "+00:00")
+        )
+        assert serialized_time.utcoffset() == timedelta(0)
+    else:
+        assert payload["health_path"] is None
+        assert payload["health_status"] is None
+        assert payload["health_checked_at"] is None
+
+    for private_field in (
+        "attempt_id",
+        "idempotency_key",
+        "container_id",
+        "container_name",
+        "workspace_id",
+        "detection_id",
+    ):
+        assert private_field not in payload
 
 
 @pytest.mark.parametrize(
@@ -249,6 +319,99 @@ def test_lifecycle_routes_delegate_to_coordinator(
     assert calls == [(database, project_id, deployment_id)]
 
 
+def test_reconciliation_route_delegates_and_formats_deployment(api_database, monkeypatch):
+    database, project_id = api_database
+    document = _deployment_document(project_id, status="failed")
+    calls = []
+
+    def fake_reconcile(database_arg, requested_project, requested_deployment):
+        calls.append((database_arg, requested_project, requested_deployment))
+        return document
+
+    monkeypatch.setattr(
+        coordinator, "reconcile_unknown_deployment", fake_reconcile
+    )
+    response = http.post(
+        f"/api/projects/{project_id}/deployments/{document['_id']}/reconcile"
+    )
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["id"] == str(document["_id"])
+    assert payload["project_id"] == str(project_id)
+    assert payload["status"] == "failed"
+    assert payload["health_path"] == "/health"
+    assert calls == [(database, project_id, document["_id"])]
+    assert "attempt_id" not in payload
+    assert "container_id" not in payload
+
+
+@pytest.mark.parametrize(
+    ("service_error", "expected_status"),
+    [
+        (coordinator.DeploymentConflictError("reconcile_conflict", "Conflict."), 409),
+        (coordinator.DeploymentStoreError("database unavailable"), 503),
+    ],
+)
+def test_reconciliation_route_maps_coordinator_errors(
+    api_database, monkeypatch, service_error, expected_status
+):
+    _, project_id = api_database
+    deployment_id = ObjectId()
+
+    def fake_reconcile(*_args):
+        raise service_error
+
+    monkeypatch.setattr(
+        coordinator,
+        "reconcile_unknown_deployment",
+        fake_reconcile,
+    )
+
+    response = http.post(
+        f"/api/projects/{project_id}/deployments/{deployment_id}/reconcile"
+    )
+
+    assert response.status_code == expected_status
+
+
+def test_reconciliation_rejects_missing_project_before_coordinator(
+    api_database, monkeypatch
+):
+    _, _ = api_database
+    monkeypatch.setattr(
+        coordinator,
+        "reconcile_unknown_deployment",
+        lambda *_args: pytest.fail("Coordinator must not run for an unknown project"),
+    )
+
+    response = http.post(
+        f"/api/projects/{ObjectId()}/deployments/{ObjectId()}/reconcile"
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    ("project_id", "deployment_id"),
+    [("invalid-project-id", str(ObjectId())), (str(ObjectId()), "invalid-deployment-id")],
+)
+def test_reconciliation_rejects_invalid_identifiers(
+    api_database, monkeypatch, project_id, deployment_id
+):
+    monkeypatch.setattr(
+        coordinator,
+        "reconcile_unknown_deployment",
+        lambda *_args: pytest.fail("Coordinator must not run for malformed identifiers"),
+    )
+
+    response = http.post(
+        f"/api/projects/{project_id}/deployments/{deployment_id}/reconcile"
+    )
+
+    assert response.status_code == 400
+
+
 def test_missing_project_is_rejected_before_deployment_lookup(api_database, monkeypatch):
     _, project_id = api_database
     monkeypatch.setattr(
@@ -329,6 +492,21 @@ def test_coordinator_lifecycle_uses_mocked_runtime_once(
         "stop_container" if operation == "stop" else "restart_container"
     )
     monkeypatch.setattr(coordinator.docker_runtime, runtime_function, fake_runtime)
+    if operation == "restart":
+        monkeypatch.setattr(
+            coordinator.docker_runtime,
+            "inspect_container",
+            lambda container_id, _project_id, requested_deployment, **_kwargs: docker_runtime.RuntimeResult(
+                operation="inspect",
+                outcome="succeeded",
+                container_id=container_id,
+                container_name=f"deploysphere-{requested_deployment}",
+                allocated_port=runtime_result.allocated_port,
+                state=runtime_result.state,
+                owned=True,
+            ),
+        )
+        monkeypatch.setattr(coordinator, "_check_readiness", lambda *_args: True)
     service_function = (
         coordinator.stop_deployment
         if operation == "stop"

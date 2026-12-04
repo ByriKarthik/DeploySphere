@@ -1,0 +1,24 @@
+# Linux EC2 overlay: host Nginx is the only public HTTP entry point.
+# Compose 2.24.4+ is required for !override.
+services:
+  mongodb:
+    restart: "no"
+
+  backend:
+    restart: "no"
+    ports: !override
+      - "127.0.0.1:8001:8001"
+
+  frontend:
+    restart: "no"
+    ports: !override
+      - "127.0.0.1:8080:80"
+
+  prometheus:
+    restart: "no"
+
+  grafana:
+    restart: "no"
+
+  node-exporter:
+    restart: "no"

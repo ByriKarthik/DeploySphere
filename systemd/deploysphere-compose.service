@@ -1,0 +1,19 @@
+[Unit]
+Description=DeploySphere Docker Compose stack (starts after its IMDS firewall)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+PartOf=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/home/ubuntu/deploysphere
+ExecStartPre=/usr/local/sbin/deploysphere-control-plane-imds-firewall.py apply
+ExecStart=/usr/bin/docker compose --project-directory /home/ubuntu/deploysphere --env-file /home/ubuntu/deploysphere/.env -f /home/ubuntu/deploysphere/docker-compose.yml -f /home/ubuntu/deploysphere/docker-compose.monitoring.yml -f /home/ubuntu/deploysphere/docker-compose.aws.yml up -d --no-recreate
+ExecStop=/usr/bin/docker compose --project-directory /home/ubuntu/deploysphere --env-file /home/ubuntu/deploysphere/.env -f /home/ubuntu/deploysphere/docker-compose.yml -f /home/ubuntu/deploysphere/docker-compose.monitoring.yml -f /home/ubuntu/deploysphere/docker-compose.aws.yml stop
+TimeoutStartSec=15min
+TimeoutStopSec=2min
+
+[Install]
+WantedBy=multi-user.target

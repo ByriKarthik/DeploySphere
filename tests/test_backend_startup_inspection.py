@@ -464,7 +464,7 @@ def test_startup_inspection_runs_under_lock_and_releases_after_exception(
     monkeypatch.setattr(database_initializer, "initialize_database", initialize)
     monkeypatch.setattr(
         deployment_coordinator,
-        "reconcile_unknown_deployment_as_failed",
+        "reconcile_unknown_deployment",
         reconcile,
     )
 

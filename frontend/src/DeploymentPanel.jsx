@@ -5,11 +5,20 @@ import {
   fetchActiveDeployment,
   fetchProjectBuilds,
   fetchProjectDeployments,
+  reconcileProjectDeployment,
   restartProjectDeployment,
   stopProjectDeployment,
 } from './services/api.js'
 
 const PAGE_SIZE = 10
+
+function deploymentStatusClass(status) {
+  if (status === 'running') return 'status-running'
+  if (status === 'failed') return 'status-failed'
+  if (status === 'unknown') return 'status-unknown'
+  if (['queued', 'creating', 'starting', 'checking_ready', 'restarting', 'stopping'].includes(status)) return 'status-progress'
+  return 'status-stopped'
+}
 
 function getRequestError(error, fallback) {
   const detail = error.response?.data?.detail
@@ -46,22 +55,42 @@ function DeploymentSummary({ deployment, title }) {
     <div className="mt-3 rounded-lg border border-white/10 bg-slate-950/60 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-sm font-medium text-slate-200">{title}</h4>
-        <span className="rounded-full border border-white/10 px-2.5 py-1 text-xs text-slate-300">
-          {deployment.status}
+        <span className={`status-pill ${deploymentStatusClass(deployment.status)}`}>
+          {deployment.status === 'checking_ready' ? 'checking readiness' : deployment.status}
         </span>
       </div>
-      {deployment.deployment_url && deployment.status === 'running' && (
+      {(deployment.application_url || deployment.deployment_url) && deployment.status === 'running' && (
         <a
-          href={deployment.deployment_url}
+          href={deployment.application_url || deployment.deployment_url}
           target="_blank"
           rel="noreferrer"
           className="mt-2 inline-block break-all text-sm text-violet-300 hover:text-violet-200"
         >
-          {deployment.deployment_url}
+          {deployment.application_url || deployment.deployment_url}
         </a>
       )}
       {deployment.error?.message && (
         <p className="mt-2 text-sm text-rose-300">{deployment.error.message}</p>
+      )}
+      {deployment.health_path && (
+        <p className="mt-2 text-xs text-slate-400">
+          Readiness: {deployment.health_status || 'pending'} · {deployment.health_path}
+        </p>
+      )}
+      {deployment.status === 'unknown' && deployment.health_status === 'failed' && (
+        <p className="mt-2 text-sm text-amber-200">
+          The container may still be running. Reconciliation will only release this reservation after Docker confirms it is stopped or missing.
+        </p>
+      )}
+      {deployment.status === 'checking_ready' && (
+        <p className="mt-2 text-sm text-amber-200">
+          Readiness may still be running or may have been interrupted. Recovery checks Docker ownership and application readiness before changing this state.
+        </p>
+      )}
+      {deployment.status === 'unknown' && deployment.health_status !== 'failed' && (
+        <p className="mt-2 text-sm text-amber-200">
+          Container state is uncertain and its reservation remains active. Recovery will inspect the exact owned container before changing the record.
+        </p>
       )}
     </div>
   )
@@ -70,9 +99,11 @@ function DeploymentSummary({ deployment, title }) {
 export default function DeploymentPanel({ project }) {
   const [builds, setBuilds] = useState([])
   const [selectedBuildId, setSelectedBuildId] = useState('')
+  const [selectedProvider, setSelectedProvider] = useState('docker')
   const [containerPort, setContainerPort] = useState(
     String(project.deployment_config?.port ?? 8080),
   )
+  const [healthPath, setHealthPath] = useState('/')
   const [buildsLoading, setBuildsLoading] = useState(true)
   const [buildsError, setBuildsError] = useState('')
   const [isBuilding, setIsBuilding] = useState(false)
@@ -164,6 +195,16 @@ export default function DeploymentPanel({ project }) {
     && detection.build_method === 'dockerfile'
   const parsedPort = /^\d+$/.test(containerPort) ? Number(containerPort) : NaN
   const validPort = Number.isInteger(parsedPort) && parsedPort >= 1 && parsedPort <= 65535
+  const normalizedHealthPath = healthPath.trim() || '/'
+  const validHealthPath = normalizedHealthPath.startsWith('/')
+    && !normalizedHealthPath.startsWith('//')
+    && normalizedHealthPath.length <= 255
+    && !normalizedHealthPath.includes('\\')
+    && !normalizedHealthPath.includes('#')
+    && ![...normalizedHealthPath].some((character) => {
+      const code = character.charCodeAt(0)
+      return code <= 31 || code === 127 || character.trim() === ''
+    })
 
   async function handleBuildImage() {
     if (buildingRequest.current || !canBuildImage) return
@@ -203,6 +244,10 @@ export default function DeploymentPanel({ project }) {
       setPortError('Enter a whole application container port from 1 to 65535.')
       return
     }
+    if (!validHealthPath) {
+      setActionError('Enter a local readiness path such as /health. Do not include a host, fragment, or control character.')
+      return
+    }
     if (!successfulBuilds.some((build) => build.id === selectedBuildId)) {
       setActionError('Select a successful image build before deploying.')
       return
@@ -212,6 +257,8 @@ export default function DeploymentPanel({ project }) {
       project.id,
       selectedBuildId,
       parsedPort,
+      normalizedHealthPath,
+      selectedProvider,
     ])
     let idempotencyKey = pendingDeploymentRequest.current?.fingerprint === requestFingerprint
       ? pendingDeploymentRequest.current.key
@@ -233,7 +280,12 @@ export default function DeploymentPanel({ project }) {
     try {
       const deployment = await createProjectDeployment(
         project.id,
-        { image_build_id: selectedBuildId, container_port: parsedPort },
+        {
+          image_build_id: selectedBuildId,
+          container_port: parsedPort,
+          health_path: normalizedHealthPath,
+          provider: selectedProvider,
+        },
         idempotencyKey,
       )
       if (pendingDeploymentRequest.current?.key === idempotencyKey) {
@@ -266,10 +318,26 @@ export default function DeploymentPanel({ project }) {
     }
   }
 
+  async function handleReconcile(deployment) {
+    setLifecycleDeploymentId(deployment.id)
+    setActionError('')
+    setActionMessage('')
+    try {
+      const updated = await reconcileProjectDeployment(project.id, deployment.id)
+      setActionMessage(`Reconciliation confirmed: ${updated.status}.`)
+      await loadDeployments(deploymentSkip)
+    } catch (error) {
+      setActionError(getRequestError(error, 'Docker could not confirm that this deployment is stopped. Its reservation remains active.'))
+      await loadDeployments(deploymentSkip)
+    } finally {
+      setLifecycleDeploymentId('')
+    }
+  }
+
   const hasNextPage = deployments.length === PAGE_SIZE
 
   return (
-    <section aria-label={`Deployments for ${project.name}`} className="mt-5 border-t border-white/10 pt-4">
+    <section aria-label={`Deployments for ${project.name}`} className="deployment-panel mt-5 border-t border-white/10 pt-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h4 className="font-medium text-white">Deployments</h4>
@@ -310,13 +378,23 @@ export default function DeploymentPanel({ project }) {
               {lifecycleDeploymentId === activeDeployment.id ? 'Restarting…' : 'Restart'}
             </button>
           )}
+          {['unknown', 'checking_ready'].includes(activeDeployment.status) && (
+            <button
+              type="button"
+              onClick={() => handleReconcile(activeDeployment)}
+              disabled={Boolean(lifecycleDeploymentId)}
+              className="rounded-lg border border-amber-300/30 bg-amber-300/10 px-3 py-2 text-sm font-medium text-amber-100 hover:bg-amber-300/20 disabled:opacity-50"
+            >
+              {lifecycleDeploymentId === activeDeployment.id ? 'Verifying readiness…' : 'Verify / recover deployment'}
+            </button>
+          )}
         </div>
       )}
       {!activeDeployment && !deploymentsLoading && !deploymentsError && (
         <p className="mt-3 text-sm text-slate-500">No active deployment.</p>
       )}
 
-      <form onSubmit={handleDeploy} className="mt-4 grid gap-3 rounded-lg border border-white/10 bg-slate-950/40 p-4 sm:grid-cols-[minmax(0,1fr)_auto_10rem_auto] sm:items-end">
+      <form onSubmit={handleDeploy} className="mt-4 grid gap-3 rounded-lg border border-white/10 bg-slate-950/40 p-4 sm:grid-cols-[minmax(0,1fr)_auto_10rem_10rem_minmax(10rem,1fr)_auto] sm:items-end">
         <label className="block text-sm font-medium text-slate-300">
           Successful image build
           <select
@@ -355,6 +433,22 @@ export default function DeploymentPanel({ project }) {
           )}
         </div>
         <label className="block text-sm font-medium text-slate-300">
+          Runtime provider
+          <select
+            value={selectedProvider}
+            onChange={(event) => {
+              pendingDeploymentRequest.current = null
+              setSelectedProvider(event.target.value)
+            }}
+            disabled={isDeploying}
+            className="mt-2 w-full rounded-lg border border-white/10 bg-slate-900 px-3 py-2.5 text-white outline-none focus:border-violet-400 disabled:opacity-60"
+          >
+            <option value="docker">Docker</option>
+            <option value="kubernetes" disabled>Kubernetes (integration in progress)</option>
+          </select>
+          <span className="mt-1 block text-xs font-normal text-slate-500">Kubernetes runtime is not available yet.</span>
+        </label>
+        <label className="block text-sm font-medium text-slate-300">
           Container port
           <input
             type="number"
@@ -370,6 +464,21 @@ export default function DeploymentPanel({ project }) {
             aria-invalid={Boolean(portError)}
             className="mt-2 w-full rounded-lg border border-white/10 bg-slate-900 px-3 py-2.5 text-white outline-none focus:border-violet-400"
           />
+        </label>
+        <label className="block text-sm font-medium text-slate-300">
+          Readiness path
+          <input
+            type="text"
+            maxLength={255}
+            value={healthPath}
+            onChange={(event) => {
+              pendingDeploymentRequest.current = null
+              setHealthPath(event.target.value)
+            }}
+            placeholder="/health"
+            className="mt-2 w-full rounded-lg border border-white/10 bg-slate-900 px-3 py-2.5 text-white outline-none focus:border-violet-400"
+          />
+          <span className="mt-1 block text-xs font-normal text-slate-500">Local path checked over HTTP; defaults to /.</span>
         </label>
         <button
           type="submit"

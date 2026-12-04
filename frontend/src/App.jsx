@@ -1,5 +1,14 @@
 
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  Activity,
+  Archive,
+  Boxes,
+  Database,
+  GitBranch,
+  LayoutDashboard,
+  Rocket,
+} from 'lucide-react'
 import {
   cloneProject,
   detectProject,
@@ -7,10 +16,49 @@ import {
   fetchProjects,
   fetchStartupDiagnostics,
   registerProject,
+  searchProjects,
 } from './services/api.js'
 import DeploymentPanel from './DeploymentPanel.jsx'
 import MongoDBInsights from './MongoDBInsights.jsx'
 import RecoveredHistory from './RecoveredHistory.jsx'
+import './App.css'
+
+const navigationItems = [
+  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'projects', label: 'Projects', icon: GitBranch },
+  { id: 'deployments', label: 'Deployments', icon: Rocket },
+  { id: 'insights', label: 'MongoDB Insights', icon: Database },
+  { id: 'recovered', label: 'Recovered projects', icon: Archive },
+]
+
+function MetricCard({ label, value, note, icon: Icon, accent }) {
+  return (
+    <article className="metric-card">
+      <div className={`metric-icon ${accent}`}><Icon size={18} aria-hidden="true" /></div>
+      <p className="metric-label">{label}</p>
+      <p className="metric-value">{value ?? '—'}</p>
+      <p className="metric-note">{note}</p>
+    </article>
+  )
+}
+
+function statusClass(status) {
+  const classes = {
+    running: 'status-running',
+    cloned: 'status-running',
+    completed: 'status-running',
+    succeeded: 'status-running',
+    failed: 'status-failed',
+    unknown: 'status-unknown',
+    checking_ready: 'status-progress',
+    building: 'status-progress',
+    cloning: 'status-progress',
+    detecting: 'status-progress',
+    stopped: 'status-stopped',
+    not_detected: 'status-neutral',
+  }
+  return classes[status] || 'status-neutral'
+}
 
 function StatusItem({ label, value, tone }) {
   return (
@@ -37,6 +85,7 @@ function getRequestError(error, fallback) {
 }
 
 function App() {
+  const [activeSection, setActiveSection] = useState('overview')
   const [health, setHealth] = useState(null)
   const [isLoadingHealth, setIsLoadingHealth] = useState(true)
   const [healthError, setHealthError] = useState('')
@@ -48,6 +97,18 @@ function App() {
   const [projects, setProjects] = useState([])
   const [isLoadingProjects, setIsLoadingProjects] = useState(true)
   const [projectsError, setProjectsError] = useState('')
+  const [projectSearchQuery, setProjectSearchQuery] = useState('')
+  const [projectSearchState, setProjectSearchState] = useState({
+    query: '',
+    projects: [],
+    loading: false,
+    error: '',
+  })
+  const [deploymentCounts, setDeploymentCounts] = useState(null)
+  const normalizedProjectSearch = projectSearchQuery.trim()
+  const publishDeploymentCounts = useCallback((counts) => {
+    setDeploymentCounts(counts)
+  }, [])
 
   const [form, setForm] = useState({
     name: '',
@@ -112,6 +173,53 @@ function App() {
     loadProjects()
     loadStartupDiagnostics()
   }, [])
+
+  useEffect(() => {
+    let current = true
+
+    if (!normalizedProjectSearch || isLoadingProjects || projectsError) {
+      return () => {
+        current = false
+      }
+    }
+
+    const timeoutId = setTimeout(async () => {
+      setProjectSearchState({
+        query: normalizedProjectSearch,
+        projects: [],
+        loading: true,
+        error: '',
+      })
+      try {
+        const results = await searchProjects(normalizedProjectSearch, 50)
+        if (current) {
+          setProjectSearchState({
+            query: normalizedProjectSearch,
+            projects: results,
+            loading: false,
+            error: '',
+          })
+        }
+      } catch (requestError) {
+        if (current) {
+          setProjectSearchState({
+            query: normalizedProjectSearch,
+            projects: [],
+            loading: false,
+            error: getRequestError(
+              requestError,
+              'Could not search registered projects.',
+            ),
+          })
+        }
+      }
+    }, 300)
+
+    return () => {
+      current = false
+      clearTimeout(timeoutId)
+    }
+  }, [normalizedProjectSearch, isLoadingProjects, projectsError])
 
   async function handleSubmit(event) {
     event.preventDefault()
@@ -294,38 +402,103 @@ function App() {
   const mongoTone =
     mongoStatus === 'connected' ? 'bg-emerald-400' : 'bg-rose-400'
 
+  const projectSearchIsCurrent =
+    projectSearchState.query === normalizedProjectSearch
+  const isSearchingProjects = Boolean(
+    normalizedProjectSearch &&
+    (!projectSearchIsCurrent || projectSearchState.loading),
+  )
+  const projectSearchError = projectSearchIsCurrent
+    ? projectSearchState.error
+    : projectsError && normalizedProjectSearch
+      ? 'Project details could not be loaded for search results.'
+      : ''
+  const projectsById = new Map(projects.map((project) => [project.id, project]))
+  const visibleProjects = normalizedProjectSearch
+    ? projectSearchIsCurrent
+      ? projectSearchState.projects
+          .map((result) => projectsById.get(result.id))
+          .filter(Boolean)
+      : []
+    : projects
+  const getDeploymentCount = (status) =>
+    deploymentCounts?.status_counts?.find((item) => item.status === status)?.count ?? null
+
   return (
-    <main className="flex min-h-screen flex-col bg-slate-950 text-white">
-      <header className="flex items-center justify-between border-b border-white/10 px-6 py-5 sm:px-10">
-        <a
-          href="/"
-          className="text-xl font-bold tracking-tight text-violet-300"
-        >
-          DeploySphere
+    <div className="app-shell">
+      <aside className="app-sidebar">
+        <a className="brand-lockup" href="#overview" onClick={() => setActiveSection('overview')}>
+          <span className="brand-symbol"><Boxes size={19} aria-hidden="true" /></span>
+          <span><strong>DeploySphere</strong><small>Developer platform</small></span>
         </a>
+        <p className="sidebar-caption">Workspace</p>
+        <nav className="sidebar-nav" aria-label="Main navigation">
+          {navigationItems.map(({ id, label, icon: Icon }) => (
+            <a
+              key={id}
+              href={`#${id}`}
+              className={`nav-link ${activeSection === id ? 'is-active' : ''}`}
+              aria-current={activeSection === id ? 'page' : undefined}
+              onClick={() => setActiveSection(id)}
+            >
+              <Icon size={17} aria-hidden="true" /><span>{label}</span>
+            </a>
+          ))}
+        </nav>
+        <div className="sidebar-footer">
+          <span className={`health-dot ${apiStatus === 'ok' ? 'is-healthy' : 'is-warning'}`} />
+          <span>{isLoadingHealth ? 'Checking platform' : `API ${apiStatus}`}</span>
+          <span className="sidebar-footer-value">{mongoStatus}</span>
+        </div>
+      </aside>
 
-        <span className="rounded-full border border-white/10 px-3 py-1 text-xs text-slate-400">
-          Application platform
-        </span>
-      </header>
+      <div className="app-main">
+        <header className="topbar">
+          <div className="topbar-title">
+            <span className="breadcrumb">Workspace <span>/</span> DeploySphere</span>
+            <h2>Cloud deployment control plane</h2>
+          </div>
+          <div className="topbar-status" aria-live="polite">
+            <span className={`status-chip ${apiStatus === 'ok' ? 'status-good' : 'status-warn'}`}><span className="health-dot" />API {apiStatus}</span>
+            <span className={`status-chip ${mongoStatus === 'connected' ? 'status-good' : 'status-bad'}`}><span className="health-dot" />MongoDB {mongoStatus}</span>
+          </div>
+        </header>
+        <nav className="mobile-nav" aria-label="Workspace sections">
+          {navigationItems.map(({ id, label }) => (
+            <a
+              key={id}
+              href={`#${id}`}
+              className={activeSection === id ? 'is-active' : ''}
+              onClick={() => setActiveSection(id)}
+            >
+              {label}
+            </a>
+          ))}
+        </nav>
 
-      <section className="mx-auto flex w-full max-w-5xl flex-1 flex-col px-6 py-14 sm:px-10 sm:py-16">
-        <p className="mb-4 text-sm font-semibold uppercase tracking-[0.2em] text-violet-300">
-          Deployment management
-        </p>
-
-        <h1 className="max-w-2xl text-4xl font-bold tracking-tight sm:text-6xl">
-          Ship with confidence.
-        </h1>
-
-        <p className="mt-5 max-w-xl text-lg leading-8 text-slate-400">
-          Register a GitHub repository and keep an eye on your platform status.
-        </p>
+        <main className="app-content">
+          <section id="overview" className="overview-hero">
+            <div className="hero-copy">
+              <p className="eyebrow"><Activity size={14} aria-hidden="true" />Deployment management</p>
+              <h1>Ship with confidence.</h1>
+              <p>Connect a repository, build an image, and manage local deployments from one operational workspace.</p>
+            </div>
+            <a className="primary-action" href="#register" onClick={() => setActiveSection('projects')}>
+              <GitBranch size={17} aria-hidden="true" />Register a project
+            </a>
+          </section>
+          <section className="metric-grid" aria-label="Platform summary">
+            <MetricCard label="Projects" value={isLoadingProjects ? '…' : projects.length} note="Registered repositories" icon={GitBranch} accent="violet" />
+            <MetricCard label="Deployments" value={deploymentCounts?.total ?? '—'} note="Across all projects" icon={Rocket} accent="blue" />
+            <MetricCard label="Running" value={getDeploymentCount('running')} note="Running applications" icon={Activity} accent="green" />
+            <MetricCard label="Failed" value={getDeploymentCount('failed')} note="Deployments needing attention" icon={Archive} accent="red" />
+          </section>
+          <div className="overview-grid">
 
         {/* System health */}
         <section
           aria-labelledby="health-heading"
-          className="mt-10 max-w-xl rounded-2xl border border-white/10 bg-slate-900/80 p-6 shadow-2xl shadow-black/20 sm:p-8"
+          className="dashboard-card health-card"
         >
           <div className="mb-6 flex items-start justify-between gap-4">
             <div>
@@ -368,7 +541,7 @@ function App() {
         {/* Startup diagnostics */}
         <section
           aria-labelledby="startup-diagnostics-heading"
-          className="mt-8 max-w-xl rounded-2xl border border-white/10 bg-slate-900/80 p-6 shadow-2xl shadow-black/20 sm:p-8"
+          className="dashboard-card diagnostics-card"
         >
           <h2 id="startup-diagnostics-heading" className="text-lg font-semibold">
             Startup deployment inspection
@@ -466,11 +639,13 @@ function App() {
             </div>
           )}
         </section>
+          </div>
 
         {/* Register project */}
         <section
+          id="register"
           aria-labelledby="register-heading"
-          className="mt-8 max-w-xl rounded-2xl border border-white/10 bg-slate-900/80 p-6 shadow-2xl shadow-black/20 sm:p-8"
+          className="dashboard-card registration-card content-section"
         >
           <h2 id="register-heading" className="text-lg font-semibold">
             Register a project
@@ -548,8 +723,9 @@ function App() {
 
         {/* Registered projects */}
         <section
+          id="projects"
           aria-labelledby="projects-heading"
-          className="mt-10 max-w-3xl"
+          className="content-section projects-section"
         >
           <div className="flex items-end justify-between gap-4">
             <div>
@@ -564,10 +740,48 @@ function App() {
 
             {!isLoadingProjects && !projectsError && (
               <span className="text-sm text-slate-500">
-                {projects.length} total
+                {normalizedProjectSearch
+                  ? `${visibleProjects.length} matches`
+                  : `${projects.length} total`}
               </span>
             )}
           </div>
+
+          <label className="mt-4 block text-sm font-medium text-slate-300">
+            Search projects
+            <input
+              type="search"
+              value={projectSearchQuery}
+              onChange={(event) => {
+                setProjectSearchState({
+                  query: '',
+                  projects: [],
+                  loading: false,
+                  error: '',
+                })
+                setProjectSearchQuery(event.target.value)
+              }}
+              disabled={Boolean(projectsError)}
+              maxLength={200}
+              placeholder="Name, GitHub repository, or branch"
+              className="mt-2 w-full rounded-lg border border-white/10 bg-slate-950 px-4 py-3 text-white outline-none transition placeholder:text-slate-600 focus:border-cyan-300 disabled:opacity-50"
+            />
+            <span className="mt-1 block text-xs text-slate-500">
+              Ranked MongoDB text search across project names, repositories, and branches.
+            </span>
+          </label>
+
+          {isSearchingProjects && (
+            <p className="mt-4 text-sm text-slate-400" role="status">
+              Searching projects…
+            </p>
+          )}
+
+          {projectSearchError && (
+            <p role="alert" className="mt-4 text-sm text-rose-300">
+              {projectSearchError}
+            </p>
+          )}
 
           {isLoadingProjects && (
             <p className="mt-5 text-sm text-slate-400">
@@ -584,19 +798,33 @@ function App() {
             </p>
           )}
 
-          {!isLoadingProjects && !projectsError && projects.length === 0 && (
+          {!isLoadingProjects &&
+            !projectsError &&
+            !normalizedProjectSearch &&
+            projects.length === 0 && (
             <p className="mt-5 rounded-xl border border-dashed border-white/10 p-6 text-sm text-slate-400">
               No projects registered yet. Add your first repository using the
               form above.
             </p>
           )}
 
-          {projects.length > 0 && (
-            <ul className="mt-5 space-y-3">
-              {projects.map((project) => (
+          {!isLoadingProjects &&
+            !projectsError &&
+            normalizedProjectSearch &&
+            !isSearchingProjects &&
+            !projectSearchError &&
+            visibleProjects.length === 0 && (
+              <p className="mt-5 rounded-xl border border-dashed border-white/10 p-6 text-sm text-slate-400">
+                No projects match “{normalizedProjectSearch}”.
+              </p>
+            )}
+
+          {visibleProjects.length > 0 && (
+            <ul className="project-list">
+              {visibleProjects.map((project) => (
                 <li
                   key={project.id}
-                  className="rounded-xl border border-white/10 bg-slate-900/70 p-5"
+                  className="project-card"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
@@ -614,16 +842,17 @@ function App() {
                       </a>
                     </div>
 
-                    <span className="rounded-full border border-white/10 px-3 py-1 text-xs text-slate-300">
-                      {project.branch}
-                    </span>
+                    <div className="project-tags">
+                      <span className="project-tag"><GitBranch size={12} aria-hidden="true" />{project.branch}</span>
+                      <span className="project-tag">{project.project_type || 'Application'}</span>
+                    </div>
                   </div>
 
                   <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
                     <div>
                       <p className="text-sm text-slate-300">
                         Clone status:{' '}
-                        <span className="font-medium text-white">
+                        <span className={`status-pill ${statusClass(project.workspace?.status)}`}>
                           {project.workspace?.status ?? 'not cloned'}
                         </span>
                       </p>
@@ -666,17 +895,11 @@ function App() {
                         <p className="text-sm text-slate-300">
                           Detection status:{' '}
                           <span
-                            className={`font-medium ${
-                              detectingProjectIds.has(project.id) ||
-                              project.detection?.status === 'detecting'
-                                ? 'text-violet-200'
-                                : project.detection?.status === 'completed'
-                                  ? 'text-emerald-300'
-                                  : project.detection?.status === 'failed' ||
-                                      detectionErrors[project.id]
-                                    ? 'text-rose-300'
-                                    : 'text-slate-400'
-                            }`}
+                            className={`status-pill ${statusClass(
+                              detectingProjectIds.has(project.id)
+                                ? 'detecting'
+                                : project.detection?.status || (detectionErrors[project.id] ? 'failed' : 'not_detected')
+                            )}`}
                           >
                             {detectingProjectIds.has(project.id)
                               ? 'detecting'
@@ -809,34 +1032,6 @@ function App() {
                       </p>
                     )}
 
-                    <div className="mt-5 border-t border-white/10 pt-4">
-                      <button
-                        type="button"
-                        aria-expanded={deploymentProjectIds.has(project.id)}
-                        onClick={() =>
-                          setDeploymentProjectIds((currentIds) => {
-                            const nextIds = new Set(currentIds)
-
-                            if (nextIds.has(project.id)) {
-                              nextIds.delete(project.id)
-                            } else {
-                              nextIds.add(project.id)
-                            }
-
-                            return nextIds
-                          })
-                        }
-                        className="rounded-lg border border-violet-400/30 bg-violet-400/10 px-4 py-2 text-sm font-medium text-violet-200 transition hover:bg-violet-400/20"
-                      >
-                        {deploymentProjectIds.has(project.id)
-                          ? 'Hide deployments'
-                          : 'Manage deployments'}
-                      </button>
-
-                      {deploymentProjectIds.has(project.id) && (
-                        <DeploymentPanel project={project} />
-                      )}
-                    </div>
                   </div>
                 </li>
               ))}
@@ -844,17 +1039,60 @@ function App() {
           )}
         </section>
 
-        {/* MongoDB analytics and query-plan diagnostics */}
-        <MongoDBInsights projects={projects} />
+        <section id="deployments" aria-labelledby="deployments-heading" className="content-section deployments-section">
+          <div className="section-heading">
+            <div>
+              <p className="eyebrow">Release operations</p>
+              <h2 id="deployments-heading">Deployments</h2>
+              <p>Build images, launch applications, and review lifecycle history for each project.</p>
+            </div>
+          </div>
+          {projects.length === 0 ? (
+            <div className="empty-state">Register a project to manage image builds and deployments.</div>
+          ) : (
+            <div className="deployment-project-list">
+              {projects.map((project) => (
+                <article key={project.id} className="deployment-project-card">
+                  <div className="deployment-project-heading">
+                    <div className="min-w-0">
+                      <h3>{project.name}</h3>
+                      <p>{project.repository_url} <span>·</span> {project.branch}</p>
+                    </div>
+                    <button
+                      type="button"
+                      aria-expanded={deploymentProjectIds.has(project.id)}
+                      onClick={() => setDeploymentProjectIds((currentIds) => {
+                        const nextIds = new Set(currentIds)
+                        if (nextIds.has(project.id)) nextIds.delete(project.id)
+                        else nextIds.add(project.id)
+                        return nextIds
+                      })}
+                      className="secondary-action"
+                    >
+                      {deploymentProjectIds.has(project.id) ? 'Hide controls' : 'Manage deployments'}
+                    </button>
+                  </div>
+                  {deploymentProjectIds.has(project.id) && <DeploymentPanel project={project} />}
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
 
-        {/* Read-only recovered historical project records */}
-        <RecoveredHistory />
-      </section>
+        <section id="insights" className="content-section feature-section">
+          <MongoDBInsights projects={projects} onCountsChange={publishDeploymentCounts} />
+        </section>
 
-      <footer className="border-t border-white/10 px-6 py-5 text-center text-sm text-slate-500">
+        <section id="recovered" className="content-section feature-section recovered-feature">
+          <RecoveredHistory />
+        </section>
+        </main>
+
+      <footer className="app-footer">
         DeploySphere · Application deployment platform
       </footer>
-    </main>
+      </div>
+    </div>
   )
 }
 

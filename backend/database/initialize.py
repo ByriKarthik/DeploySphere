@@ -39,7 +39,6 @@ NEW_DEPLOYMENT_REQUIRED_FIELDS = (
     "detection_id",
     "attempt_id",
     "idempotency_key",
-    "container_name",
     "container_port",
     "updated_at",
 )
@@ -89,9 +88,10 @@ COLLECTION_VALIDATORS = {
         "$jsonSchema": {
             "bsonType": "object",
             "required": ["project_id", "status", "created_at"],
-            # Legacy statuses retain their original minimal shape. Every new
-            # lifecycle status requires the stable build/workspace identity,
-            # idempotency data, container identity, and request port.
+            # Legacy statuses retain their original minimal shape. New lifecycle
+            # records require stable build/workspace and request identity. Provider
+            # resource identity is optional while a deployment is being created;
+            # old Docker records may continue using container_id/container_name.
             "oneOf": [
                 {
                     "properties": {
@@ -121,6 +121,19 @@ COLLECTION_VALIDATORS = {
                     "enum": [*DEPLOYMENT_STATUSES, *LEGACY_DEPLOYMENT_STATUSES],
                 },
                 "commit_hash": {"bsonType": "string"},
+                # Optional additive fields: historical records without these
+                # remain valid and are interpreted as Docker deployments.
+                "provider": {"bsonType": "string", "enum": ["docker", "kubernetes"]},
+                "resource": {
+                    "bsonType": "object",
+                    "required": ["id", "name"],
+                    "properties": {
+                        "id": {"bsonType": "string", "minLength": 1, "maxLength": 256},
+                        "name": {"bsonType": "string", "minLength": 1, "maxLength": 253},
+                        "scope": {"bsonType": "string", "minLength": 1, "maxLength": 253},
+                    },
+                },
+                "image_reference": {"bsonType": "string", "minLength": 1, "maxLength": 512},
                 "docker_image": {"bsonType": "string"},
                 "container_id": {"bsonType": "string"},
                 "container_name": {
@@ -305,6 +318,28 @@ COLLECTION_VALIDATORS = {
                 },
                 "image_tag": {"bsonType": "string", "minLength": 1, "maxLength": 255},
                 "image_id": {"bsonType": "string", "maxLength": 255},
+                # Optional additive ECR metadata; legacy and Docker-only build
+                # records remain valid without any of these fields.
+                "ecr_repository_uri": {
+                    "bsonType": "string",
+                    "maxLength": 512,
+                    "pattern": "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com(\\.cn)?/[a-z0-9._/-]+$",
+                },
+                "ecr_image_tag": {
+                    "bsonType": "string",
+                    "maxLength": 64,
+                    "pattern": "^build-[a-f0-9]{24}$",
+                },
+                "ecr_image_digest": {
+                    "bsonType": "string",
+                    "pattern": "^sha256:[a-f0-9]{64}$",
+                },
+                "ecr_image_reference": {
+                    "bsonType": "string",
+                    "maxLength": 768,
+                    "pattern": "^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com(\\.cn)?/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$",
+                },
+                "ecr_published_at": {"bsonType": "date"},
                 # These values must be POSIX-style relative paths or a safe
                 # staging identifier. Filesystem containment is checked by
                 # the future build service before it opens or copies a path.

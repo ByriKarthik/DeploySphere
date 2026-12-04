@@ -103,6 +103,33 @@ def _seed_unknown_deployment(database):
     return p_id, b_id, deployment_id, container_id, attempt_id
 
 
+def _seed_stopped_deployment(database):
+    """Insert a valid stopped deployment for restart recovery tests."""
+    p_id, b_id, w_id, d_id = _seed_project_and_build(database)
+    deployment_id = ObjectId()
+    attempt_id = uuid4().hex
+    now = datetime.now(timezone.utc)
+    database.deployments.insert_one({
+        "_id": deployment_id,
+        "project_id": p_id,
+        "image_build_id": b_id,
+        "workspace_id": w_id,
+        "detection_id": d_id,
+        "attempt_id": attempt_id,
+        "idempotency_key": f"restart-recovery-{uuid4().hex}",
+        "status": "stopped",
+        "commit_hash": "a" * 40,
+        "docker_image": IMAGE_TAG,
+        "container_id": CONTAINER_ID,
+        "container_name": f"deploysphere-{deployment_id}",
+        "container_port": 8080,
+        "health_path": "/health",
+        "created_at": now,
+        "updated_at": now,
+    })
+    return p_id, deployment_id, attempt_id
+
+
 def _forbid_docker_runtime(monkeypatch):
     """Ensure reconciliation and reservation tests never invoke Docker."""
     for operation in (
@@ -130,6 +157,11 @@ def _mock_runtime(
     start_error=None,
     allocated_port=49152,
     start_state="running",
+    inspect_outcome="indeterminate",
+    inspect_error=None,
+    inspect_state="running",
+    inspect_allocated_port=49152,
+    inspect_owned=True,
     on_start_hook=None,
 ):
     """Mock Docker runtime functions without invoking Docker."""
@@ -175,8 +207,21 @@ def _mock_runtime(
             error=start_error,
         )
 
+    def fake_inspect(container_id, project_id, deployment_id, timeout_seconds=30):
+        return docker_runtime.RuntimeResult(
+            operation="inspect",
+            outcome=inspect_outcome,
+            container_id=container_id,
+            container_name=f"deploysphere-{deployment_id}",
+            allocated_port=inspect_allocated_port,
+            state=inspect_state,
+            owned=inspect_owned,
+            error=inspect_error,
+        )
+
     monkeypatch.setattr(coordinator.docker_runtime, "create_container", fake_create)
     monkeypatch.setattr(coordinator.docker_runtime, "start_container", fake_start)
+    monkeypatch.setattr(coordinator.docker_runtime, "inspect_container", fake_inspect)
     return create_calls, start_calls
 
 
@@ -184,6 +229,7 @@ def _mock_runtime(
 def test_successful_deployment_flow(disposable_database, monkeypatch):
     p_id, b_id, w_id, d_id = _seed_project_and_build(disposable_database)
     creates, starts = _mock_runtime(monkeypatch)
+    monkeypatch.setattr(coordinator, "_check_readiness", lambda *_args: True)
 
     doc, is_replay = coordinator.deploy_project(
         disposable_database,
@@ -468,187 +514,7 @@ def test_deploy_project_duplicate_active_deployment(disposable_database, monkeyp
     assert exc_info.value.code == "active_deployment_exists"
 
 
-def test_reconcile_unknown_deployment_as_failed_preserves_identity(
-    disposable_database, monkeypatch
-):
-    p_id, _, deployment_id, container_id, attempt_id = _seed_unknown_deployment(
-        disposable_database
-    )
-    _forbid_docker_runtime(monkeypatch)
-    before = disposable_database.deployments.find_one({"_id": deployment_id})
-
-    reconciled = coordinator.reconcile_unknown_deployment_as_failed(
-        disposable_database,
-        p_id,
-        deployment_id,
-        container_id,
-        attempt_id=attempt_id,
-    )
-
-    assert reconciled["status"] == "failed"
-    assert reconciled["updated_at"] >= before["updated_at"]
-    assert reconciled["error"]["code"] == coordinator.RECONCILIATION_ERROR_CODE
-    assert reconciled["error"]["message"] == coordinator.RECONCILIATION_ERROR_MESSAGE
-    for field in (
-        "_id",
-        "project_id",
-        "image_build_id",
-        "workspace_id",
-        "detection_id",
-        "attempt_id",
-        "docker_image",
-        "container_id",
-        "container_name",
-        "container_port",
-    ):
-        assert reconciled.get(field) == before.get(field)
-    assert "image_id" not in reconciled
-
-
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"project_id": ObjectId()},
-        {"deployment_id": ObjectId()},
-        {"container_id": "f" * 64},
-        {"attempt_id": "f" * 32},
-    ],
-)
-def test_reconciliation_identifier_mismatch_conflicts_without_update(
-    disposable_database, monkeypatch, overrides
-):
-    p_id, _, deployment_id, container_id, attempt_id = _seed_unknown_deployment(
-        disposable_database
-    )
-    _forbid_docker_runtime(monkeypatch)
-    before = disposable_database.deployments.find_one({"_id": deployment_id})
-    args = {
-        "project_id": p_id,
-        "deployment_id": deployment_id,
-        "container_id": container_id,
-        "attempt_id": attempt_id,
-    }
-    args.update(overrides)
-
-    with pytest.raises(coordinator.DeploymentConflictError) as exc_info:
-        coordinator.reconcile_unknown_deployment_as_failed(
-            disposable_database,
-            args["project_id"],
-            args["deployment_id"],
-            args["container_id"],
-            args["attempt_id"],
-        )
-
-    after = disposable_database.deployments.find_one({"_id": deployment_id})
-    assert exc_info.value.code == "deployment_reconciliation_conflict"
-    assert after == before
-
-
-@pytest.mark.parametrize("attempt_id", ["", "not-an-attempt-id", None])
-def test_reconciliation_rejects_invalid_attempt_ids(
-    disposable_database, monkeypatch, attempt_id
-):
-    p_id, _, deployment_id, container_id, _ = _seed_unknown_deployment(
-        disposable_database
-    )
-    _forbid_docker_runtime(monkeypatch)
-    before = disposable_database.deployments.find_one({"_id": deployment_id})
-
-    with pytest.raises(coordinator.DeploymentRequestError) as exc_info:
-        coordinator.reconcile_unknown_deployment_as_failed(
-            disposable_database,
-            p_id,
-            deployment_id,
-            container_id,
-            attempt_id,
-        )
-
-    after = disposable_database.deployments.find_one({"_id": deployment_id})
-    assert exc_info.value.code == "invalid_attempt_id"
-    assert after == before
-
-
-def test_reconciliation_requires_attempt_id(disposable_database, monkeypatch):
-    p_id, _, deployment_id, container_id, _ = _seed_unknown_deployment(
-        disposable_database
-    )
-    _forbid_docker_runtime(monkeypatch)
-    before = disposable_database.deployments.find_one({"_id": deployment_id})
-
-    with pytest.raises(TypeError, match="attempt_id"):
-        coordinator.reconcile_unknown_deployment_as_failed(
-            disposable_database,
-            p_id,
-            deployment_id,
-            container_id,
-        )
-
-    assert disposable_database.deployments.find_one({"_id": deployment_id}) == before
-
-
-def test_reconciliation_rejects_non_unknown_status_without_overwrite(
-    disposable_database, monkeypatch
-):
-    p_id, _, deployment_id, container_id, attempt_id = _seed_unknown_deployment(
-        disposable_database
-    )
-    _forbid_docker_runtime(monkeypatch)
-    disposable_database.deployments.update_one(
-        {"_id": deployment_id},
-        {"$set": {"status": "running"}},
-    )
-    before = disposable_database.deployments.find_one({"_id": deployment_id})
-
-    with pytest.raises(coordinator.DeploymentConflictError) as exc_info:
-        coordinator.reconcile_unknown_deployment_as_failed(
-            disposable_database,
-            p_id,
-            deployment_id,
-            container_id,
-            attempt_id,
-        )
-
-    assert exc_info.value.code == "deployment_reconciliation_conflict"
-    assert disposable_database.deployments.find_one({"_id": deployment_id}) == before
-
-
-def test_concurrent_reconciliations_only_transition_matching_record_once(
-    disposable_database, monkeypatch
-):
-    p_id, _, deployment_id, container_id, attempt_id = _seed_unknown_deployment(
-        disposable_database
-    )
-    _forbid_docker_runtime(monkeypatch)
-
-    def reconcile():
-        try:
-            return coordinator.reconcile_unknown_deployment_as_failed(
-                disposable_database,
-                p_id,
-                deployment_id,
-                container_id,
-                attempt_id,
-            )
-        except coordinator.DeploymentConflictError as error:
-            return error
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = list(executor.map(lambda _: reconcile(), range(2)))
-
-    assert sum(isinstance(result, dict) for result in results) == 1
-    conflicts = [
-        result
-        for result in results
-        if isinstance(result, coordinator.DeploymentConflictError)
-    ]
-    assert len(conflicts) == 1
-    assert conflicts[0].code == "deployment_reconciliation_conflict"
-    record = disposable_database.deployments.find_one({"_id": deployment_id})
-    assert record["status"] == "failed"
-    assert record["container_id"] == container_id
-
-
-def test_reconciliation_releases_active_index_and_allows_next_reservation(
+def test_verified_reconciliation_releases_active_index_and_preserves_identity(
     disposable_database, monkeypatch
 ):
     p_id, build_id, deployment_id, container_id, attempt_id = _seed_unknown_deployment(
@@ -663,13 +529,23 @@ def test_reconciliation_releases_active_index_and_allows_next_reservation(
         )
     assert active_conflict.value.code == "active_deployment_exists"
 
-    coordinator.reconcile_unknown_deployment_as_failed(
-        disposable_database,
-        p_id,
-        deployment_id,
-        container_id,
-        attempt_id=attempt_id,
+    monkeypatch.setattr(
+        coordinator.docker_runtime,
+        "inspect_container",
+        lambda *_args, **_kwargs: docker_runtime.RuntimeResult(
+            operation="inspect",
+            outcome="succeeded",
+            container_id=container_id,
+            container_name=f"deploysphere-{deployment_id}",
+            state="exited",
+            owned=True,
+        ),
     )
+    reconciled = coordinator.reconcile_unknown_deployment(
+        disposable_database, p_id, deployment_id
+    )
+    assert reconciled["status"] == "failed"
+    assert reconciled["container_id"] == container_id
     reservation, replay = coordinator._reserve_deployment(
         disposable_database, p_id, build, 8080, "next-deployment-key"
     )
@@ -679,6 +555,31 @@ def test_reconciliation_releases_active_index_and_allows_next_reservation(
     assert disposable_database.deployments.find_one({"_id": deployment_id})[
         "container_id"
     ] == container_id
+
+
+@pytest.mark.parametrize("inspection", [
+    docker_runtime.RuntimeResult(
+        operation="inspect", outcome="succeeded", container_id="a" * 64,
+        container_name="deploysphere-wrong", state="exited", owned=False,
+    ),
+    docker_runtime.RuntimeResult(
+        operation="inspect", outcome="indeterminate", error=docker_runtime.RuntimeError("docker_unavailable", "safe"),
+    ),
+])
+def test_verified_reconciliation_refuses_ambiguous_inspection(
+    disposable_database, monkeypatch, inspection
+):
+    p_id, _, deployment_id, _, _ = _seed_unknown_deployment(disposable_database)
+    monkeypatch.setattr(coordinator.docker_runtime, "inspect_container", lambda *_args, **_kwargs: inspection)
+    before = disposable_database.deployments.find_one({"_id": deployment_id})
+
+    result = coordinator.reconcile_unknown_deployment(
+        disposable_database, p_id, deployment_id
+    )
+
+    after = disposable_database.deployments.find_one({"_id": deployment_id})
+    assert result["status"] == after["status"] == "unknown"
+    assert after["container_id"] == before["container_id"]
 
 
 @pytest.mark.parametrize(
@@ -899,6 +800,334 @@ def test_emergency_unknown_does_not_overwrite_newer_terminal_deployment(disposab
     assert len(starts) == 0
 
 
+@pytest.mark.parametrize("container_state", ["created", "exited"])
+def test_restart_persistence_failure_after_confirmed_stopped_state_marks_unknown(
+    disposable_database, monkeypatch, container_state
+):
+    project_id, deployment_id, _ = _seed_stopped_deployment(disposable_database)
+    container_name = f"deploysphere-{deployment_id}"
+
+    monkeypatch.setattr(
+        coordinator.docker_runtime,
+        "restart_container",
+        lambda **_kwargs: docker_runtime.RuntimeResult(
+            operation="restart",
+            outcome="failed",
+            container_id=CONTAINER_ID,
+            container_name=container_name,
+            owned=True,
+            error=docker_runtime.RuntimeError("docker_command_failed", "safe"),
+        ),
+    )
+    monkeypatch.setattr(
+        coordinator.docker_runtime,
+        "inspect_container",
+        lambda *_args, **_kwargs: docker_runtime.RuntimeResult(
+            operation="inspect",
+            outcome="succeeded",
+            container_id=CONTAINER_ID,
+            container_name=container_name,
+            state=container_state,
+            owned=True,
+        ),
+    )
+
+    original_update = pymongo.collection.Collection.find_one_and_update
+    failed_updates = []
+
+    def fail_stopped_persistence(self, filter_document, update, *args, **kwargs):
+        if self.name == "deployments" and update.get("$set", {}).get("status") == "stopped":
+            failed_updates.append(filter_document.copy())
+            raise PyMongoError("simulated stopped-state persistence failure")
+        return original_update(self, filter_document, update, *args, **kwargs)
+
+    monkeypatch.setattr(
+        pymongo.collection.Collection,
+        "find_one_and_update",
+        fail_stopped_persistence,
+    )
+
+    with pytest.raises(coordinator.DeploymentStoreError):
+        coordinator.restart_deployment(disposable_database, project_id, deployment_id)
+
+    saved = disposable_database.deployments.find_one({"_id": deployment_id})
+    assert len(failed_updates) == 1
+    assert failed_updates[0]["status"] == "restarting"
+    assert saved["status"] == "unknown"
+    assert saved["error"]["code"] == "mongodb_persistence_failed"
+    assert saved["container_id"] == CONTAINER_ID
+    assert saved["container_name"] == container_name
+
+
+def test_restart_unknown_persistence_failure_emergency_records_mongodb_error(
+    disposable_database, monkeypatch
+):
+    project_id, deployment_id, _ = _seed_stopped_deployment(disposable_database)
+    container_name = f"deploysphere-{deployment_id}"
+    uncertain = docker_runtime.RuntimeError(
+        "inspection_inconclusive", "Docker state could not be confirmed."
+    )
+
+    monkeypatch.setattr(
+        coordinator.docker_runtime,
+        "restart_container",
+        lambda **_kwargs: docker_runtime.RuntimeResult(
+            operation="restart",
+            outcome="indeterminate",
+            container_id=CONTAINER_ID,
+            container_name=container_name,
+            error=uncertain,
+        ),
+    )
+    monkeypatch.setattr(
+        coordinator.docker_runtime,
+        "inspect_container",
+        lambda *_args, **_kwargs: docker_runtime.RuntimeResult(
+            operation="inspect",
+            outcome="indeterminate",
+            container_id=CONTAINER_ID,
+            container_name=container_name,
+            error=uncertain,
+        ),
+    )
+
+    original_update = pymongo.collection.Collection.find_one_and_update
+    failed_updates = []
+
+    def fail_unknown_persistence(self, filter_document, update, *args, **kwargs):
+        if self.name == "deployments" and update.get("$set", {}).get("status") == "unknown":
+            failed_updates.append(filter_document.copy())
+            raise PyMongoError("simulated unknown-state persistence failure")
+        return original_update(self, filter_document, update, *args, **kwargs)
+
+    monkeypatch.setattr(
+        pymongo.collection.Collection,
+        "find_one_and_update",
+        fail_unknown_persistence,
+    )
+
+    with pytest.raises(coordinator.DeploymentStoreError):
+        coordinator.restart_deployment(disposable_database, project_id, deployment_id)
+
+    saved = disposable_database.deployments.find_one({"_id": deployment_id})
+    assert len(failed_updates) == 1
+    assert failed_updates[0]["status"] == "restarting"
+    assert saved["status"] == "unknown"
+    assert saved["error"]["code"] == "mongodb_persistence_failed"
+    assert saved["container_id"] == CONTAINER_ID
+    assert saved["container_name"] == container_name
+
+
+def test_restart_emergency_recovery_does_not_overwrite_superseded_attempt(
+    disposable_database, monkeypatch
+):
+    project_id, deployment_id, original_attempt_id = _seed_stopped_deployment(disposable_database)
+    container_name = f"deploysphere-{deployment_id}"
+    replacement_attempt_id = uuid4().hex
+    uncertain = docker_runtime.RuntimeError(
+        "inspection_inconclusive", "Docker state could not be confirmed."
+    )
+
+    monkeypatch.setattr(
+        coordinator.docker_runtime,
+        "restart_container",
+        lambda **_kwargs: docker_runtime.RuntimeResult(
+            operation="restart",
+            outcome="indeterminate",
+            container_id=CONTAINER_ID,
+            container_name=container_name,
+            error=uncertain,
+        ),
+    )
+    monkeypatch.setattr(
+        coordinator.docker_runtime,
+        "inspect_container",
+        lambda *_args, **_kwargs: docker_runtime.RuntimeResult(
+            operation="inspect",
+            outcome="indeterminate",
+            container_id=CONTAINER_ID,
+            container_name=container_name,
+            error=uncertain,
+        ),
+    )
+
+    original_update = pymongo.collection.Collection.find_one_and_update
+    original_update_one = pymongo.collection.Collection.update_one
+    superseded = []
+
+    def supersede_before_unknown_persistence(self, filter_document, update, *args, **kwargs):
+        if self.name == "deployments" and update.get("$set", {}).get("status") == "unknown":
+            original_update_one(
+                self,
+                {"_id": deployment_id, "attempt_id": original_attempt_id, "status": "restarting"},
+                {"$set": {"attempt_id": replacement_attempt_id}},
+            )
+            superseded.append(True)
+            raise PyMongoError("simulated persistence failure after superseding attempt")
+        return original_update(self, filter_document, update, *args, **kwargs)
+
+    monkeypatch.setattr(
+        pymongo.collection.Collection,
+        "find_one_and_update",
+        supersede_before_unknown_persistence,
+    )
+
+    with pytest.raises(coordinator.DeploymentStoreError):
+        coordinator.restart_deployment(disposable_database, project_id, deployment_id)
+
+    saved = disposable_database.deployments.find_one({"_id": deployment_id})
+    assert superseded == [True]
+    assert saved["attempt_id"] == replacement_attempt_id
+    assert saved["status"] == "restarting"
+    assert saved["container_id"] == CONTAINER_ID
+    assert saved["container_name"] == container_name
+    assert saved.get("error", {}).get("code") != "mongodb_persistence_failed"
+
+
+def test_restart_invalid_health_path_persistence_failure_marks_unknown(
+    disposable_database, monkeypatch
+):
+    project_id, deployment_id, attempt_id = _seed_stopped_deployment(disposable_database)
+    container_name = f"deploysphere-{deployment_id}"
+    disposable_database.deployments.update_one(
+        {"_id": deployment_id}, {"$set": {"health_path": "//invalid"}}
+    )
+    inspection = docker_runtime.RuntimeResult(
+        operation="inspect",
+        outcome="succeeded",
+        container_id=CONTAINER_ID,
+        container_name=container_name,
+        allocated_port=49152,
+        state="running",
+        owned=True,
+    )
+    monkeypatch.setattr(
+        coordinator.docker_runtime,
+        "restart_container",
+        lambda **_kwargs: docker_runtime.RuntimeResult(
+            operation="restart",
+            outcome="failed",
+            container_id=CONTAINER_ID,
+            container_name=container_name,
+            error=docker_runtime.RuntimeError("docker_command_failed", "safe"),
+        ),
+    )
+    inspect = Mock(return_value=inspection)
+    monkeypatch.setattr(coordinator.docker_runtime, "inspect_container", inspect)
+
+    original_update = pymongo.collection.Collection.find_one_and_update
+
+    def fail_unknown_persistence(self, filter_document, update, *args, **kwargs):
+        if self.name == "deployments" and update.get("$set", {}).get("status") == "unknown":
+            raise PyMongoError("simulated invalid-health-path persistence failure")
+        return original_update(self, filter_document, update, *args, **kwargs)
+
+    monkeypatch.setattr(
+        pymongo.collection.Collection,
+        "find_one_and_update",
+        fail_unknown_persistence,
+    )
+
+    with pytest.raises(coordinator.DeploymentStoreError):
+        coordinator.restart_deployment(disposable_database, project_id, deployment_id)
+
+    inspect.assert_called_once()
+    saved = disposable_database.deployments.find_one({"_id": deployment_id})
+    assert saved["status"] == "unknown"
+    assert saved["error"]["code"] == "mongodb_persistence_failed"
+    assert saved["project_id"] == project_id
+    assert saved["container_id"] == CONTAINER_ID
+    assert saved["container_name"] == container_name
+    assert saved["attempt_id"] == attempt_id
+
+
+@pytest.mark.parametrize("supersede_attempt", [False, True])
+def test_stop_persistence_failure_uses_identity_checked_emergency_recovery(
+    disposable_database, monkeypatch, supersede_attempt
+):
+    project_id, deployment_id, attempt_id = _seed_stopped_deployment(disposable_database)
+    container_name = f"deploysphere-{deployment_id}"
+    replacement_attempt_id = uuid4().hex
+    disposable_database.deployments.update_one(
+        {"_id": deployment_id},
+        {"$set": {
+            "status": "running",
+            "allocated_port": 49152,
+            "deployment_url": "http://127.0.0.1:49152",
+        }},
+    )
+    stop = Mock(return_value=docker_runtime.RuntimeResult(
+        operation="stop",
+        outcome="succeeded",
+        container_id=CONTAINER_ID,
+        container_name=container_name,
+        state="exited",
+        owned=True,
+    ))
+    monkeypatch.setattr(coordinator.docker_runtime, "stop_container", stop)
+
+    original_find_one_and_update = pymongo.collection.Collection.find_one_and_update
+    original_update_one = pymongo.collection.Collection.update_one
+    emergency_queries = []
+
+    def capture_emergency_update(self, filter_document, update, *args, **kwargs):
+        if self.name == "deployments" and update.get("$set", {}).get("status") == "unknown":
+            emergency_queries.append(filter_document.copy())
+        return original_update_one(self, filter_document, update, *args, **kwargs)
+
+    monkeypatch.setattr(
+        pymongo.collection.Collection,
+        "update_one",
+        capture_emergency_update,
+    )
+
+    def fail_stopped_persistence(self, filter_document, update, *args, **kwargs):
+        if self.name == "deployments" and update.get("$set", {}).get("status") == "stopped":
+            if supersede_attempt:
+                original_update_one(
+                    self,
+                    {
+                        "_id": deployment_id,
+                        "attempt_id": attempt_id,
+                        "status": "stopping",
+                    },
+                    {"$set": {"attempt_id": replacement_attempt_id}},
+                )
+            raise PyMongoError("simulated stopped-state persistence failure")
+        return original_find_one_and_update(self, filter_document, update, *args, **kwargs)
+
+    monkeypatch.setattr(
+        pymongo.collection.Collection,
+        "find_one_and_update",
+        fail_stopped_persistence,
+    )
+
+    with pytest.raises(coordinator.DeploymentStoreError):
+        coordinator.stop_deployment(disposable_database, project_id, deployment_id)
+
+    assert stop.call_count == 1
+    assert len(emergency_queries) == 1
+    recovery_filter = emergency_queries[0]
+    assert recovery_filter["_id"] == deployment_id
+    assert recovery_filter["project_id"] == project_id
+    assert recovery_filter["container_name"] == container_name
+    assert recovery_filter["attempt_id"] == attempt_id
+    assert recovery_filter["status"] == {"$in": ("stopping",)}
+    assert recovery_filter["$or"] == [{"container_id": CONTAINER_ID}]
+
+    saved = disposable_database.deployments.find_one({"_id": deployment_id})
+    assert saved["container_id"] == CONTAINER_ID
+    assert saved["container_name"] == container_name
+    if supersede_attempt:
+        assert saved["attempt_id"] == replacement_attempt_id
+        assert saved["status"] == "stopping"
+        assert saved.get("error", {}).get("code") != "mongodb_persistence_failed"
+    else:
+        assert saved["attempt_id"] == attempt_id
+        assert saved["status"] == "unknown"
+        assert saved["error"]["code"] == "mongodb_persistence_failed"
+
+
 # 18. Docker start failure
 def test_deploy_project_docker_start_failure(disposable_database, monkeypatch):
     p_id, b_id, _, _ = _seed_project_and_build(disposable_database)
@@ -906,6 +1135,8 @@ def test_deploy_project_docker_start_failure(disposable_database, monkeypatch):
         monkeypatch,
         start_outcome="failed",
         start_error=docker_runtime.RuntimeError("docker_command_failed", "Failed to start container"),
+        inspect_outcome="succeeded",
+        inspect_state="exited",
     )
 
     doc, is_replay = coordinator.deploy_project(
@@ -930,6 +1161,10 @@ def test_deploy_project_docker_start_indeterminate(disposable_database, monkeypa
         monkeypatch,
         start_outcome="indeterminate",
         start_error=docker_runtime.RuntimeError("docker_outcome_indeterminate", "Timeout on start"),
+        inspect_outcome="indeterminate",
+        inspect_error=docker_runtime.RuntimeError(
+            "inspection_inconclusive", "Docker inspection could not confirm the container state."
+        ),
     )
 
     doc, is_replay = coordinator.deploy_project(
@@ -942,7 +1177,7 @@ def test_deploy_project_docker_start_indeterminate(disposable_database, monkeypa
 
     assert is_replay is False
     assert doc["status"] == "unknown"
-    assert doc["error"]["code"] == "docker_outcome_indeterminate"
+    assert doc["error"]["code"] == "inspection_inconclusive"
 
 
 # 20. Running result without valid allocated port
@@ -954,6 +1189,10 @@ def test_deploy_project_running_result_without_valid_allocated_port(disposable_d
         start_outcome="succeeded",
         allocated_port=bad_port,
         start_state="running",
+        inspect_outcome="succeeded",
+        inspect_state="running",
+        inspect_allocated_port=bad_port,
+        inspect_owned=True,
     )
 
     doc, is_replay = coordinator.deploy_project(
@@ -966,7 +1205,9 @@ def test_deploy_project_running_result_without_valid_allocated_port(disposable_d
 
     assert is_replay is False
     assert doc["status"] == "unknown"
-    assert doc["error"]["code"] == "port_binding_unavailable"
+    # Inspection confirms the exact container is running, but without a valid
+    # host-port binding the coordinator treats the Docker outcome as uncertain.
+    assert doc["error"]["code"] == "docker_outcome_indeterminate"
     assert doc.get("allocated_port") is None
     assert doc.get("deployment_url") is None
 
@@ -975,11 +1216,12 @@ def test_deploy_project_running_result_without_valid_allocated_port(disposable_d
 def test_deploy_project_mongodb_failure_after_docker_start(disposable_database, monkeypatch):
     p_id, b_id, _, _ = _seed_project_and_build(disposable_database)
     creates, starts = _mock_runtime(monkeypatch)
+    monkeypatch.setattr(coordinator, "_check_readiness", lambda *_args: True)
 
     original_find_one_and_update = pymongo.collection.Collection.find_one_and_update
 
     def fail_on_running(self, filter_dict, update_dict, *args, **kwargs):
-        if self.name == "deployments" and filter_dict.get("status") == "starting" and update_dict.get("$set", {}).get("status") == "running":
+        if self.name == "deployments" and filter_dict.get("status") == "checking_ready" and update_dict.get("$set", {}).get("status") == "running":
             raise PyMongoError("Simulated write failure on running")
         return original_find_one_and_update(self, filter_dict, update_dict, *args, **kwargs)
 

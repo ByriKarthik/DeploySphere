@@ -4,3 +4,5 @@ pydantic
 pymongo
 python-dotenv
 uvicorn
+boto3
+kubernetes

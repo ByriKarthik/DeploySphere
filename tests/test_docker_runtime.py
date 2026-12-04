@@ -9,6 +9,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, Thread
 import time
+from unittest.mock import Mock
 
 import pytest
 from bson import ObjectId
@@ -879,6 +880,89 @@ def test_create_uses_deterministic_name_labels_security_limits_and_loopback_bind
     assert f"{runtime.DEPLOYMENT_LABEL}={DEPLOYMENT_ID}" in create_call
 
 
+@pytest.mark.parametrize(("outcome", "stdout", "expected"), [
+    ("succeeded", b"204\n", True),
+    ("succeeded", b"503\n", False),
+    ("failed", b"", False),
+])
+def test_readiness_probe_uses_owned_container_network_namespace(
+    monkeypatch, outcome, stdout, expected
+):
+    from contextlib import nullcontext
+
+    monkeypatch.setenv(runtime.READINESS_PROBE_IMAGE_ENV, "deploysphere-backend:local")
+    monkeypatch.setattr(runtime, "verify_deploysphere_ownership", lambda *_args, **_kwargs: runtime.RuntimeResult(
+        operation="inspect", outcome="succeeded", container_id=CONTAINER_ID,
+        container_port=8080, state="running", owned=True,
+    ))
+    command = Mock(return_value=runtime._CommandResult(outcome, 0, stdout))
+    monkeypatch.setattr(runtime, "_SessionOwner", lambda: nullcontext(object()))
+    monkeypatch.setattr(runtime, "_run_command", command)
+
+    assert runtime.probe_container_readiness(
+        CONTAINER_ID, PROJECT_ID, DEPLOYMENT_ID, 8080, "/health"
+    ) is expected
+    args = command.call_args.args[1]
+    assert args[0:4] == ["run", "--rm", "--network", f"container:{CONTAINER_ID}"]
+    assert "--read-only" in args
+    assert "--cap-drop" in args and args[args.index("--cap-drop") + 1] == "ALL"
+    assert args[-1] == "http://127.0.0.1:8080/health"
+    assert not any(value.startswith("127.0.0.1:") for value in args)
+
+
+def test_readiness_probe_refuses_unowned_or_nonrunning_containers(monkeypatch):
+    monkeypatch.setenv(runtime.READINESS_PROBE_IMAGE_ENV, "deploysphere-backend:local")
+    monkeypatch.setattr(runtime, "verify_deploysphere_ownership", lambda *_args, **_kwargs: runtime.RuntimeResult(
+        operation="inspect", outcome="succeeded", container_id=CONTAINER_ID,
+        container_port=8080, state="exited", owned=True,
+    ))
+    run = Mock()
+    monkeypatch.setattr(runtime, "_run_command", run)
+    assert not runtime.probe_container_readiness(
+        CONTAINER_ID, PROJECT_ID, DEPLOYMENT_ID, 8080, "/"
+    )
+    run.assert_not_called()
+
+
+def test_readiness_probe_refuses_container_without_verified_ownership(monkeypatch):
+    monkeypatch.setenv(runtime.READINESS_PROBE_IMAGE_ENV, "deploysphere-backend:local")
+    monkeypatch.setattr(runtime, "verify_deploysphere_ownership", lambda *_args, **_kwargs: runtime.RuntimeResult(
+        operation="inspect", outcome="succeeded", container_id=CONTAINER_ID,
+        container_port=8080, state="running", owned=False,
+    ))
+    run = Mock()
+    monkeypatch.setattr(runtime, "_run_command", run)
+    assert not runtime.probe_container_readiness(
+        CONTAINER_ID, PROJECT_ID, DEPLOYMENT_ID, 8080, "/"
+    )
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("port", [0, 65536, True])
+def test_readiness_probe_rejects_invalid_or_unavailable_ports(monkeypatch, port):
+    monkeypatch.setenv(runtime.READINESS_PROBE_IMAGE_ENV, "deploysphere-backend:local")
+    run = Mock()
+    monkeypatch.setattr(runtime, "_run_command", run)
+    assert not runtime.probe_container_readiness(
+        CONTAINER_ID, PROJECT_ID, DEPLOYMENT_ID, port, "/"
+    )
+    run.assert_not_called()
+
+
+def test_readiness_probe_refuses_container_port_mismatch(monkeypatch):
+    monkeypatch.setenv(runtime.READINESS_PROBE_IMAGE_ENV, "deploysphere-backend:local")
+    monkeypatch.setattr(runtime, "verify_deploysphere_ownership", lambda *_args, **_kwargs: runtime.RuntimeResult(
+        operation="inspect", outcome="succeeded", container_id=CONTAINER_ID,
+        container_port=8081, state="running", owned=True,
+    ))
+    run = Mock()
+    monkeypatch.setattr(runtime, "_run_command", run)
+    assert not runtime.probe_container_readiness(
+        CONTAINER_ID, PROJECT_ID, DEPLOYMENT_ID, 8080, "/"
+    )
+    run.assert_not_called()
+
+
 def test_runtime_commands_use_shell_false_and_isolated_empty_docker_config(
     monkeypatch,
 ):
@@ -1412,6 +1496,45 @@ def test_ownership_check_and_inspect_return_only_verified_container_metadata(mon
     assert inspected.state == "created"
     assert inspected.container_port == 8080
     assert inspected.allocated_port == 49152
+
+
+@pytest.mark.parametrize(
+    ("stderr_output", "expected_code"),
+    [
+        (
+            f"Error: No such object: {CONTAINER_ID}".encode("ascii"),
+            "container_not_found",
+        ),
+        (
+            b"Cannot connect to the Docker daemon at unix:///var/run/docker.sock. "
+            b"Is the docker daemon running?",
+            "docker_unavailable",
+        ),
+        (b"unrecognized Docker error", "inspection_inconclusive"),
+    ],
+)
+def test_ordinary_inspection_classifies_docker_errors(
+    monkeypatch, stderr_output, expected_code
+):
+    _mock_docker(monkeypatch, failure="inspect", stderr_output=stderr_output)
+
+    result = runtime.verify_deploysphere_ownership(
+        CONTAINER_ID, PROJECT_ID, DEPLOYMENT_ID
+    )
+
+    assert result.outcome == "failed"
+    assert result.error is not None
+    assert result.error.code == expected_code
+
+
+def test_ordinary_inspection_timeout_is_inconclusive(monkeypatch):
+    _mock_docker(monkeypatch, timeout_action="inspect")
+
+    result = runtime.inspect_container(CONTAINER_ID, PROJECT_ID, DEPLOYMENT_ID)
+
+    assert result.outcome == "indeterminate"
+    assert result.error is not None
+    assert result.error.code == "inspection_inconclusive"
 
 
 def test_startup_inspection_discovers_only_the_exact_deterministic_name(monkeypatch):

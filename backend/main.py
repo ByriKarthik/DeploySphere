@@ -17,7 +17,11 @@ from backend.routers.project_workspaces import router as project_workspaces_rout
 from backend.routers.project_detections import router as project_detections_router
 from backend.routers.project_builds import router as project_builds_router
 from backend.routers.deployments import router as deployments_router
-from backend.routers.deployment_reports import router as deployment_reports_router
+from backend.routers.application_proxy import router as application_proxy_router
+from backend.routers.deployment_reports import (
+    analytics_router as analytics_router,
+    router as deployment_reports_router,
+)
 from backend.routers.query_plan_diagnostics import (
     router as query_plan_diagnostics_router,
 )
@@ -84,7 +88,9 @@ app.include_router(project_workspaces_router)
 app.include_router(project_detections_router)
 app.include_router(project_builds_router)
 app.include_router(deployments_router)
+app.include_router(application_proxy_router)
 app.include_router(deployment_reports_router)
+app.include_router(analytics_router)
 app.include_router(query_plan_diagnostics_router)
 app.include_router(startup_diagnostics_router)
 app.include_router(recovered_history_router)

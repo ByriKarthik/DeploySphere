@@ -23,6 +23,13 @@ export async function fetchProjects() {
   return response.data
 }
 
+export async function searchProjects(query, limit = 50) {
+  const response = await axios.get(`${API_BASE_URL}/api/projects/search`, {
+    params: { q: query, limit },
+  })
+  return response.data
+}
+
 export async function cloneProject(projectId) {
   const response = await axios.post(`${API_BASE_URL}/api/projects/${projectId}/clone`)
   return response.data
@@ -85,10 +92,28 @@ export async function restartProjectDeployment(projectId, deploymentId) {
   return response.data
 }
 
+export async function reconcileProjectDeployment(projectId, deploymentId) {
+  const response = await axios.post(
+    `${API_BASE_URL}/api/projects/${projectId}/deployments/${deploymentId}/reconcile`,
+  )
+  return response.data
+}
+
 // MongoDB aggregation: deployment totals grouped by lifecycle status.
 export async function fetchDeploymentStatusCounts(projectId = '') {
   const response = await axios.get(`${API_BASE_URL}/api/deployments/status-counts`, {
     params: projectId ? { project_id: projectId } : {},
+  })
+  return response.data
+}
+
+export async function fetchBuildAnalytics({ days = 30, limit = 10, projectId = '' } = {}) {
+  const response = await axios.get(`${API_BASE_URL}/api/analytics/builds`, {
+    params: {
+      days,
+      limit,
+      ...(projectId ? { project_id: projectId } : {}),
+    },
   })
   return response.data
 }
@@ -111,7 +136,42 @@ export async function fetchCoveredDeploymentQueryPlan(projectId) {
   return response.data
 }
 
-// Read-only historical project and deployment history.
+// Read-only, cursor-paginated recovery project listing.
+export async function fetchRecoveredProjectsPage({ limit = 20, cursor, signal } = {}) {
+  const response = await axios.get(`${API_BASE_URL}/api/recovered/projects/page`, {
+    params: { limit, ...(cursor ? { cursor } : {}) },
+    signal,
+  })
+  return response.data
+}
+
+// Build and deployment history use separate cursors on the recovery API.
+export async function fetchRecoveredProjectHistory(
+  projectId,
+  {
+    buildLimit = 10,
+    deploymentLimit = 10,
+    buildCursor,
+    deploymentCursor,
+    signal,
+  } = {},
+) {
+  const response = await axios.get(
+    `${API_BASE_URL}/api/recovered/projects/${projectId}/history`,
+    {
+      params: {
+        build_limit: buildLimit,
+        deployment_limit: deploymentLimit,
+        ...(buildCursor ? { build_cursor: buildCursor } : {}),
+        ...(deploymentCursor ? { deployment_cursor: deploymentCursor } : {}),
+      },
+      signal,
+    },
+  )
+  return response.data
+}
+
+// Kept for any existing callers of the backward-compatible legacy endpoint.
 export async function fetchRecoveredHistory() {
   const response = await axios.get(`${API_BASE_URL}/api/recovered/projects`)
   return response.data

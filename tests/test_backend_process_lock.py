@@ -225,7 +225,7 @@ def test_lifespan_holds_lock_without_database_initialization_or_recovery(
     monkeypatch.setattr(database_initializer, "initialize_database", initialize)
     monkeypatch.setattr(
         deployment_coordinator,
-        "reconcile_unknown_deployment_as_failed",
+        "reconcile_unknown_deployment",
         reconcile,
     )
 
